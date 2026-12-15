@@ -8,7 +8,7 @@ Requires Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loade
 
 Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
 
-Enable **Write Log** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
+Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
 
 ## Preview Test
 
