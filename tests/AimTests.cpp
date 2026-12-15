@@ -24,4 +24,8 @@ int main()
     if (!Fresh(1180, 1000, kHoldMilliseconds) || Fresh(1181, 1000, kHoldMilliseconds) ||
         Fresh(999, 1000, kShotMilliseconds))
         return 4;
+    if (std::abs(StockStyleCosine(1.0f, 8.99f) - std::cos(0.25f)) > 0.0001f ||
+        std::abs(StockStyleCosine(1.0f, 9.0f) - std::cos(0.30f)) > 0.0001f ||
+        !(StockStyleCosine(0.5f, 0.0f) > StockStyleCosine(1.0f, 0.0f)))
+        return 5;
 }

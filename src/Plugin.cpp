@@ -25,6 +25,7 @@ constexpr DWORD kGrappleReticle = 0x764c90;
 constexpr DWORD kFireStart = 0x79dcb0;
 constexpr DWORD kFireUpdate = 0x61d6b0;
 constexpr DWORD kPlayerManager = 0x118fb24;
+constexpr DWORD kCamera = 0x11900f8;
 constexpr DWORD kGrappleDevice = 0xeba968;
 constexpr DWORD kAimPoint = 0x44;
 constexpr DWORD kCharacterAim = 0xa34;
@@ -60,6 +61,8 @@ struct AimFrame
     bool probing{};
     bool hasProbe{};
     bool snapped{};
+    bool stockStyle{};
+    float cosine{};
 };
 
 struct PendingShot
@@ -76,6 +79,7 @@ using PlayerAim = void(__thiscall*)(void*);
 std::atomic<PlayerAim> nextPlayerAim{};
 LONG bootstrapped;
 bool logging;
+bool cameraScaled;
 float snapCosine;
 wchar_t logPath[MAX_PATH];
 LONG initialized;
@@ -176,8 +180,9 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
 
     Ray candidate{};
     frame.hasProbe = false;
-    if (centre->fraction < 1.0f || !grapple::Fresh(GetTickCount64(), frame.retainedAt, grapple::kHoldMilliseconds) ||
-        !frame.retainedAt || !grapple::RetentionRay(*ray, frame.retained.point, start, limit, snapCosine, candidate))
+    if (centre->fraction < 1.0f || !frame.retainedAt ||
+        (!frame.stockStyle && !grapple::Fresh(GetTickCount64(), frame.retainedAt, grapple::kHoldMilliseconds)) ||
+        !grapple::RetentionRay(*ray, frame.retained.point, start, limit, frame.cosine, candidate))
         return hit;
 
     // Use a separate collector with the stock camera filter for the extra ray.
@@ -219,6 +224,23 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     frame.owner = owner;
     frame.sensor = sensor;
     frame.hasProbe = false;
+    frame.cosine = snapCosine;
+    frame.stockStyle = false;
+    if (cameraScaled && frame.retainedAt)
+    {
+        const auto* camera = Read<const BYTE*>(Address(kCamera));
+        const unsigned index = camera ? Read<unsigned>(camera, 0x10) : 2;
+        const float fov = index < 2 ? Read<float>(camera, 0x1fc + index * 0xa8) : 0.0f;
+        if (fov >= 0.1f && fov <= 1.4f)
+        {
+            using Velocity = Point*(__thiscall*)(const BYTE*, Point*);
+            const auto readVelocity = reinterpret_cast<Velocity>(Address(0x8a0bd0));
+            Point velocity{};
+            readVelocity(owner + 0xf0, &velocity);
+            frame.cosine = grapple::StockStyleCosine(fov, grapple::Dot(velocity, velocity));
+            frame.stockStyle = true;
+        }
+    }
     frame.probing = true;
     update(sensor, owner);
     frame.probing = false;
@@ -263,8 +285,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         return normal;
     }
 
-    if (frame.hasProbe && !Read<const void*>(sensor, 0x3c) && !Read<const void*>(sensor, 0x50) &&
-        grapple::Fresh(now, frame.retainedAt, grapple::kHoldMilliseconds))
+    if (frame.hasProbe && !Read<const void*>(sensor, 0x3c) && !Read<const void*>(sensor, 0x50))
     {
         const auto probe = ProbeSensor(frame.probe, frame.probeFraction);
         reticleSensor = probe.data();
@@ -280,6 +301,8 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         }
         Write(device, 0x44, normal);
     }
+    if (frame.stockStyle)
+        frame.retainedAt = 0;
     clear();
     return normal;
 }
@@ -660,6 +683,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     GetPrivateProfileStringW(L"GrappleAimAssist", L"SnapDegrees", L"1.5", value, ARRAYSIZE(value), ini);
     const float degrees = std::wcstof(value, nullptr);
     snapCosine = std::cos((degrees >= 0.25f && degrees <= 5.0f ? degrees : 1.5f) * 0.01745329252f);
+    GetPrivateProfileStringW(L"GrappleAimAssist", L"SnapMode", L"JC3", value, ARRAYSIZE(value), ini);
+    cameraScaled = _wcsicmp(value, L"Fixed") != 0;
 
     image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     if (!image)

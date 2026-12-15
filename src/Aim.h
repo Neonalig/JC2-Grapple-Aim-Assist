@@ -32,6 +32,12 @@ struct Contact
 constexpr std::uint64_t kHoldMilliseconds = 180;
 constexpr std::uint64_t kShotMilliseconds = 100;
 
+inline float StockStyleCosine(float fieldOfView, float speedSquared)
+{
+    // JC3 compares acos(direction dot forward) / camera FOV to its last-valid limit.
+    return std::cos(fieldOfView * (speedSquared >= 3.0f * 3.0f ? 0.30f : 0.25f));
+}
+
 inline bool Fresh(std::uint64_t now, std::uint64_t then, std::uint64_t window)
 {
     return now >= then && now - then <= window;
