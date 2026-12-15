@@ -47,5 +47,21 @@ int main()
     }
     if (result != alternateAim || Read<const BYTE*>(entryAddress, 0x184) != stockAim || !reticleRead)
         return 3;
+
+    std::array<BYTE, 0x2c> lua{};
+    std::array<LuaValue, 8> values{};
+    std::array<LuaCall, 3> calls{};
+    DWORD script[]{0x05014446, 0x06000105, 0x0603484b, 0x06010099, 0x05900189};
+    const DWORD* pc = script + 4;
+    values[5].type = 7;
+    calls[1] = {values.data(), values.data() + values.size(), 2, nullptr, &pc, 0};
+    calls[2].base = values.data() + 7;
+    Write(lua.data(), 0x14, &calls[2]);
+    Write(lua.data(), 0x28, calls.data());
+    if (GrappleSprite(lua.data()) != &values[5])
+        return 4;
+    script[4] ^= 1;
+    if (GrappleSprite(lua.data()))
+        return 5;
     return 0;
 }

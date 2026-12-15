@@ -10,8 +10,8 @@ Edit `JC2GrappleAimAssist.ini` and restart to change the settings. `Enabled=0` d
 
 ## Preview Test
 
-1. Aim at the edge of a distant building. Move slightly off the edge and tap Grapple while the grapple indicator remains visible. The hook should land near the last valid point. Repeat while falling and under the parachute.
-2. Aim farther off the edge or move behind nearby cover. The assist should let go and the normal reticle should take over. Repeat while moving and with `SnapMode=Fixed` to compare the margins.
+1. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
+2. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
 3. Repeat with a gun equipped. The gun and main crosshair should follow the mouse. Test a moving vehicle and a second tether anchor with Independent Tether installed.
 4. If a shot misses where the indicator held, save the diagnostic log and record the approach and crosshair in a short clip.
 

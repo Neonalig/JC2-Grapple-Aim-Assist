@@ -62,7 +62,9 @@ struct AimFrame
     bool hasProbe{};
     bool snapped{};
     bool stockStyle{};
-    float cosine{};
+    float fov{};
+    float speedSquared{};
+    grapple::LookMotion look{};
 };
 
 struct PendingShot
@@ -178,11 +180,18 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
     if (!frame.probing)
         return hit;
 
+    const auto now = GetTickCount64();
+    float cosine = snapCosine;
+    if (frame.stockStyle)
+    {
+        frame.look.Sample(ray->direction, now, frame.fov);
+        cosine = grapple::StockStyleCosine(frame.fov, frame.speedSquared, frame.look.QuickTurn(now));
+    }
     Ray candidate{};
     frame.hasProbe = false;
     if (centre->fraction < 1.0f || !frame.retainedAt ||
-        (!frame.stockStyle && !grapple::Fresh(GetTickCount64(), frame.retainedAt, grapple::kHoldMilliseconds)) ||
-        !grapple::RetentionRay(*ray, frame.retained.point, start, limit, frame.cosine, candidate))
+        (!frame.stockStyle && !grapple::Fresh(now, frame.retainedAt, grapple::kHoldMilliseconds)) ||
+        !grapple::RetentionRay(*ray, frame.retained.point, start, limit, cosine, candidate))
         return hit;
 
     // Use a separate collector with the stock camera filter for the extra ray.
@@ -224,9 +233,8 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     frame.owner = owner;
     frame.sensor = sensor;
     frame.hasProbe = false;
-    frame.cosine = snapCosine;
     frame.stockStyle = false;
-    if (cameraScaled && frame.retainedAt)
+    if (cameraScaled)
     {
         const auto* camera = Read<const BYTE*>(Address(kCamera));
         const unsigned index = camera ? Read<unsigned>(camera, 0x10) : 2;
@@ -236,11 +244,15 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
             using Velocity = Point*(__thiscall*)(const BYTE*, Point*);
             const auto readVelocity = reinterpret_cast<Velocity>(Address(0x8a0bd0));
             Point velocity{};
-            readVelocity(owner + 0xf0, &velocity);
-            frame.cosine = grapple::StockStyleCosine(fov, grapple::Dot(velocity, velocity));
+            if (frame.retainedAt)
+                readVelocity(owner + 0xf0, &velocity);
+            frame.fov = fov;
+            frame.speedSquared = grapple::Dot(velocity, velocity);
             frame.stockStyle = true;
         }
     }
+    if (!frame.stockStyle)
+        frame.look = {};
     frame.probing = true;
     update(sensor, owner);
     frame.probing = false;
@@ -295,7 +307,13 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         {
             Publish({owner, device, centre, frame.probe, now});
             if (!frame.snapped)
-                Log("Retained a fixed grapple target.");
+            {
+                const char* margin = !frame.stockStyle ? "fixed" : frame.speedSquared >= 9.0f ? "fast movement" :
+                                     frame.look.QuickTurn(now) ? "quick turn" : "small turn";
+                char message[96];
+                std::snprintf(message, sizeof(message), "Retained a fixed grapple target using the %s margin.", margin);
+                Log(message);
+            }
             frame.snapped = true;
             return assisted;
         }
@@ -305,6 +323,118 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         frame.retainedAt = 0;
     clear();
     return normal;
+}
+
+struct LuaValue
+{
+    unsigned type;
+    DWORD value;
+};
+
+struct LuaCall
+{
+    const LuaValue* base;
+    const LuaValue* top;
+    unsigned state;
+    const DWORD* savedPc;
+    const DWORD* const* livePc;
+    int tailCalls;
+};
+static_assert(sizeof(LuaCall) == 0x18);
+
+const LuaValue* GrappleSprite(const BYTE* lua)
+{
+    const auto* call = Read<const LuaCall*>(lua, 0x14);
+    const auto* firstCall = Read<const LuaCall*>(lua, 0x28);
+    if (call <= firstCall + 1)
+        return nullptr;
+    const auto& caller = call[-1];
+    if ((caller.state & 1) || caller.base + 7 != call->base)
+        return nullptr;
+
+    // The stock HUD reads o.grapple into R5 and calls CanGrappleTarget in R6.
+    // Both Steam HUD bundles have this sequence immediately around the call.
+    constexpr DWORD code[]{0x05014446, 0x06000105, 0x0603484b, 0x06010099, 0x05900189};
+    const auto* pc = (caller.state & 2) && caller.livePc ? *caller.livePc : caller.savedPc;
+    if (!pc || std::memcmp(pc - 4, code, sizeof(code)) != 0)
+        return nullptr;
+
+    const auto* sprite = caller.base + 5;
+    return sprite->type == 5 || sprite->type == 7 ? sprite : nullptr;
+}
+
+int __cdecl SetGrappleSpritePosition(BYTE* lua)
+{
+    using PushString = void(__cdecl*)(BYTE*, const char*);
+    using PushNumber = void(__cdecl*)(BYTE*, float);
+    using TableAccess = void(__cdecl*)(BYTE*, int);
+    const auto pushString = reinterpret_cast<PushString>(Address(0xaeb870));
+    const auto pushNumber = reinterpret_cast<PushNumber>(Address(0xa9fb20));
+    const auto getTable = reinterpret_cast<TableAccess>(Address(0xaeba00));
+    const auto setTable = reinterpret_cast<TableAccess>(Address(0xaebc00));
+    const auto* args = Read<const BYTE*>(lua, 0x0c);
+    const float x = Read<float>(args, 0x0c);
+    const float y = Read<float>(args, 0x14);
+
+    pushString(lua, "position");
+    getTable(lua, 1);
+    pushString(lua, "x");
+    pushNumber(lua, x);
+    setTable(lua, 4);
+    pushString(lua, "y");
+    pushNumber(lua, y);
+    setTable(lua, 4);
+    return 0;
+}
+
+void __cdecl PositionGrappleSprite(BYTE* lua, int available)
+{
+    using PushBoolean = void(__cdecl*)(BYTE*, int);
+    const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
+    AcquireSRWLockShared(&shotLock);
+    const auto shot = published;
+    ReleaseSRWLockShared(&shotLock);
+    const auto* sprite = available && shot.owner && grapple::Fresh(GetTickCount64(), shot.time, grapple::kShotMilliseconds)
+        ? GrappleSprite(lua) : nullptr;
+    if (sprite && shot.owner == LocalPlayer())
+    {
+        struct ScreenPoint { float x, y; } screen{};
+        using Project = bool(__thiscall*)(const void*, const Point*, ScreenPoint*, bool);
+        const auto* gui = Read<const void*>(Address(0x118fc20));
+        const auto* view = Read<const BYTE*>(Address(0x11919f4));
+        const auto project = reinterpret_cast<Project>(Address(0x514f60));
+        if (gui && view && Read<const void*>(view, 0x10) && project(gui, &shot.contact.point, &screen, false) &&
+            std::isfinite(screen.x) && std::isfinite(screen.y))
+        {
+            using LuaCallback = int(__cdecl*)(BYTE*);
+            using PushClosure = void(__cdecl*)(BYTE*, LuaCallback, int);
+            using ProtectedCall = int(__cdecl*)(BYTE*, int, int, int);
+            using SetTop = void(__cdecl*)(BYTE*, int);
+            using PushNumber = void(__cdecl*)(BYTE*, float);
+            const auto pushNumber = reinterpret_cast<PushNumber>(Address(0xa9fb20));
+            const LuaValue clip = *sprite;
+            reinterpret_cast<PushClosure>(Address(0xaeb940))(lua, &SetGrappleSpritePosition, 0);
+            auto* top = Read<LuaValue*>(lua, 0x08);
+            *top = clip;
+            Write(lua, 0x08, top + 1);
+            pushNumber(lua, screen.x);
+            pushNumber(lua, screen.y);
+            static std::atomic<bool> reported{};
+            static std::atomic<bool> reportedError{};
+            if (reinterpret_cast<ProtectedCall>(Address(0xaebde0))(lua, 3, 0, 0) == 0)
+            {
+                if (!reported.exchange(true))
+                    Log("Positioned the grapple HUD icon at the retained target.");
+            }
+            else
+            {
+                reinterpret_cast<SetTop>(Address(0xaeb130))(lua, -2);
+                if (!reportedError.exchange(true))
+                    Log("Could not position the grapple HUD icon.");
+            }
+        }
+    }
+    pushBoolean(lua, available);
 }
 
 void __fastcall StartFire(void* action, void*, const void* reference)
@@ -475,6 +605,7 @@ bool Install()
         RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x75fa53, kGrappleReticle, reinterpret_cast<Hook>(&ShowGrappleReticle)),
+        RedirectCall(0xa39b57, 0xa9fb10, reinterpret_cast<Hook>(&PositionGrappleSprite)),
         {0x764d39, reinterpret_cast<Hook>(&ReticleLoad), 0xe8, {0x8b, 0xb6, 0x84, 1, 0, 0}, 6},
         RedirectCall(0x61d9e3, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
