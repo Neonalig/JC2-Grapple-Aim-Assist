@@ -131,6 +131,7 @@ std::atomic<DWORD> focusEpoch{1};
 std::atomic<bool> hudSnagged{};
 LONG bootstrapped;
 bool logging;
+bool traceOnly;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
 std::array<bool, 3> allowedTargets{true, true, true};
@@ -319,6 +320,25 @@ bool InForeground()
            client.right > client.left && client.bottom > client.top;
 }
 
+void LogWindowFocus()
+{
+    const HWND window = GetForegroundWindow();
+    RECT bounds{}, client{};
+    DWORD process{};
+    const DWORD thread = window ? GetWindowThreadProcessId(window, &process) : 0;
+    if (process != GetCurrentProcessId() || !GetWindowRect(window, &bounds) || !GetClientRect(window, &client))
+    {
+        Log("Game window gained focus.");
+        return;
+    }
+    char message[180];
+    std::snprintf(message, sizeof(message),
+                  "Game window gained focus. Window thread %lu, client %ldx%ld, origin %ld,%ld, style 0x%08lX.",
+                  thread, client.right - client.left, client.bottom - client.top,
+                  bounds.left, bounds.top, static_cast<DWORD>(GetWindowLongW(window, GWL_STYLE)));
+    Log(message);
+}
+
 bool ActiveFocus(DWORD focus)
 {
     return !(focus & 1) && focus == focusEpoch.load() && InForeground();
@@ -343,7 +363,8 @@ DWORD WINAPI WatchFocus(void*)
         else if (!foregroundSince)
         {
             foregroundSince = now;
-            Log("Game window gained focus.");
+            if (logging)
+                LogWindowFocus();
         }
         else if ((focus & 1) && now - foregroundSince >= 500)
         {
@@ -1036,8 +1057,16 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     // Keep executable code untouched until the game's Steam startup and first local aim update have finished.
     if (logging)
         diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
-    Log(Install() ? "Grapple Aim Assist installed on the live player controller."
-                  : "Grapple Aim Assist could not install its native hooks.");
+    if (Install())
+    {
+        char message[96];
+        std::snprintf(message, sizeof(message), "Grapple Aim Assist installed on the live player thread %lu.", GetCurrentThreadId());
+        Log(message);
+    }
+    else
+    {
+        Log("Grapple Aim Assist could not install its native hooks.");
+    }
     SwapPlayerAim(reinterpret_cast<void*>(&AfterPlayerAim), reinterpret_cast<void*>(next));
 }
 
@@ -1093,6 +1122,12 @@ DWORD WINAPI WaitForPlayer(void*)
         auto* aim = Read<void*>(Address(kPlayerAimSlot));
         if (owner && owner == previousOwner && aim && aim == previousAim)
         {
+            if (traceOnly)
+            {
+                diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
+                Log("Trace-only mode is active. Grapple aim and HUD hooks are disabled.");
+                return 0;
+            }
             if (SupportedAim(aim))
             {
                 nextPlayerAim.store(reinterpret_cast<PlayerAim>(aim));
@@ -1137,6 +1172,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
         return;
     logging = GetPrivateProfileIntW(L"GrappleAimAssist", L"Logging", 0, ini) != 0;
+    traceOnly = logging && GetPrivateProfileIntW(L"GrappleAimAssist", L"TraceOnly", 0, ini) != 0;
     if (logging)
         DeleteFileW(logPath);
     wchar_t value[32];
