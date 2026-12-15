@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -17,6 +18,8 @@ constexpr DWORD kPreferredBase = 0x400000;
 constexpr DWORD kTimestamp = 0x4c1b5791;
 constexpr DWORD kImageSize = 0x10d2000;
 constexpr DWORD kAimUpdate = 0x7036d0;
+constexpr DWORD kPlayerAimSlot = 0xe4cd68;
+constexpr DWORD kPlayerAim = 0x5df870;
 constexpr DWORD kCastRay = 0x9a9a50;
 constexpr DWORD kGrappleReticle = 0x764c90;
 constexpr DWORD kFireStart = 0x79dcb0;
@@ -69,6 +72,9 @@ struct PendingShot
 BYTE* image;
 void* nextFireStart;
 void* nextFire;
+using PlayerAim = void(__thiscall*)(void*);
+std::atomic<PlayerAim> nextPlayerAim{};
+LONG bootstrapped;
 bool logging;
 float snapCosine;
 wchar_t logPath[MAX_PATH];
@@ -524,6 +530,109 @@ bool Install()
         VirtualFree(stub, 0, MEM_RELEASE);
     return ready;
 }
+
+bool SwapPlayerAim(void* expected, void* replacement)
+{
+    auto* slot = reinterpret_cast<void* volatile*>(Address(kPlayerAimSlot));
+    DWORD previous{};
+    if (!VirtualProtect(Address(kPlayerAimSlot), sizeof(*slot), PAGE_READWRITE, &previous))
+        return false;
+    const bool changed = InterlockedCompareExchangePointer(slot, replacement, expected) == expected;
+    DWORD unused{};
+    VirtualProtect(Address(kPlayerAimSlot), sizeof(*slot), previous, &unused);
+    return changed;
+}
+
+void __fastcall AfterPlayerAim(void* controller, void*)
+{
+    const auto next = nextPlayerAim.load();
+    next(controller);
+    const auto* owner = LocalPlayer();
+    if (!owner || Read<const BYTE*>(controller, 0x40) != owner || !PlayerDevice(owner) ||
+        InterlockedCompareExchange(&bootstrapped, 1, 0) != 0)
+        return;
+
+    // Keep executable code untouched until the game's Steam startup and first local aim update have finished.
+    Log(Install() ? "Grapple Aim Assist installed on the live player controller."
+                  : "Grapple Aim Assist could not install its native hooks.");
+    SwapPlayerAim(reinterpret_cast<void*>(&AfterPlayerAim), reinterpret_cast<void*>(next));
+}
+
+bool SupportedAim(const void* aim)
+{
+    using FlightQuery = const void* const* (__cdecl*)();
+    bool flightWaiting = false;
+    for (const auto* name : {L"JC2Wingsuit.asi", L"JC2ParachuteMomentumFix.asi"})
+    {
+        const auto module = GetModuleHandleW(name);
+        const auto query = module ? reinterpret_cast<FlightQuery>(GetProcAddress(module, "JC2GetFlightHooksV1")) : nullptr;
+        const auto* hooks = query ? query() : nullptr;
+        if (hooks && *hooks == aim)
+            return true;
+        flightWaiting |= hooks != nullptr;
+    }
+    if (flightWaiting)
+        return false;
+
+    MEMORY_BASIC_INFORMATION region{};
+    if (!VirtualQuery(aim, &region, sizeof(region)) || region.State != MEM_COMMIT ||
+        !(region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        return false;
+    const auto tether = GetModuleHandleW(L"JC2IndependentTether.asi");
+    if (tether)
+        return region.AllocationBase == tether;
+    const auto configurator = GetModuleHandleW(L"JC2AdvancedConfiguratorCore.dll");
+    return aim == Address(kPlayerAim) || (configurator && region.AllocationBase == configurator);
+}
+
+const BYTE* ReadyPlayer()
+{
+    __try
+    {
+        const auto* owner = LocalPlayer();
+        return PlayerDevice(owner) ? owner : nullptr;
+    }
+    __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR)
+                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+        return nullptr;
+    }
+}
+
+DWORD WINAPI WaitForPlayer(void*)
+{
+    const BYTE* previousOwner{};
+    void* previousAim{};
+    ULONGLONG liveSince{};
+    for (;;)
+    {
+        const auto* owner = ReadyPlayer();
+        auto* aim = Read<void*>(Address(kPlayerAimSlot));
+        if (owner && owner == previousOwner && aim && aim == previousAim)
+        {
+            if (SupportedAim(aim))
+            {
+                nextPlayerAim.store(reinterpret_cast<PlayerAim>(aim));
+                if (SwapPlayerAim(aim, reinterpret_cast<void*>(&AfterPlayerAim)))
+                    return 0;
+            }
+            if (!liveSince)
+                liveSince = GetTickCount64();
+            if (GetTickCount64() - liveSince > 5000)
+            {
+                Log("Grapple Aim Assist could not join the live player aim callback.");
+                return 0;
+            }
+        }
+        else
+        {
+            liveSince = 0;
+        }
+        previousOwner = owner;
+        previousAim = aim;
+        Sleep(50);
+    }
+}
 }
 
 extern "C" __declspec(dllexport) void __cdecl InitializeASI()
@@ -559,5 +668,19 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(image + dos->e_lfanew);
     const bool supported = dos->e_magic == IMAGE_DOS_SIGNATURE && nt->Signature == IMAGE_NT_SIGNATURE &&
                            nt->FileHeader.TimeDateStamp == kTimestamp && nt->OptionalHeader.SizeOfImage == kImageSize;
-    Log(supported && Install() ? "Grapple Aim Assist installed." : "Grapple Aim Assist could not install.");
+    if (!supported)
+    {
+        Log("Grapple Aim Assist does not support this game executable.");
+        return;
+    }
+    const auto watcher = CreateThread(nullptr, 0, &WaitForPlayer, nullptr, 0, nullptr);
+    if (watcher)
+    {
+        CloseHandle(watcher);
+        Log("Grapple Aim Assist is waiting for the live player controller.");
+    }
+    else
+    {
+        Log("Grapple Aim Assist could not start its player watcher.");
+    }
 }
