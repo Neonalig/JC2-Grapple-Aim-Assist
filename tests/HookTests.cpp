@@ -1,7 +1,74 @@
 #include "../src/Plugin.cpp"
 
-int main()
+namespace
 {
+void RaiseTestFault()
+{
+    __try
+    {
+        const ULONG_PTR details[]{0, 0x1234};
+        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, ARRAYSIZE(details), details);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+}
+
+bool TestNativeExit()
+{
+    wchar_t directory[MAX_PATH], log[MAX_PATH], executable[MAX_PATH];
+    if (!GetTempPathW(ARRAYSIZE(directory), directory) || !GetTempFileNameW(directory, L"jca", 0, log))
+        return false;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION child{};
+    wchar_t command[MAX_PATH * 2 + 40];
+    bool passed = false;
+    if (GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) &&
+        swprintf_s(command, L"\"%ls\" --native-exit \"%ls\"", executable, log) > 0 &&
+        CreateProcessW(executable, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child))
+    {
+        DWORD code{};
+        if (WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
+            GetExitCodeProcess(child.hProcess, &code) && code == 0x8000dead)
+        {
+            FILE* file{};
+            if (_wfopen_s(&file, log, L"rb") == 0)
+            {
+                char output[8192]{};
+                std::fread(output, 1, sizeof(output) - 1, file);
+                std::fclose(file);
+                passed = std::strstr(output, "Native exit 0x8000DEAD") && std::strstr(output, "Exit stack") &&
+                         std::strstr(output, "Recent first-chance exception 0xC0000005") &&
+                         std::strstr(output, "stage diagnostic test");
+                if (!passed)
+                    std::fputs(output, stderr);
+            }
+        }
+        else
+        {
+            TerminateProcess(child.hProcess, 1);
+        }
+        CloseHandle(child.hThread);
+        CloseHandle(child.hProcess);
+    }
+    DeleteFileW(log);
+    return passed;
+}
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc == 3 && std::wcscmp(argv[1], L"--native-exit") == 0)
+    {
+        void* volatile slot = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess"));
+        diagnostics::Start(&slot, argv[2]);
+        const diagnostics::Stage stage("diagnostic test");
+        RaiseTestFault();
+        reinterpret_cast<void(WINAPI*)(UINT)>(slot)(0x8000dead);
+        return 8;
+    }
+
     std::array<BYTE, 0xb00> owner{};
     std::array<BYTE, 0x200> entry{};
     Sensor stock{}, alternative{};
@@ -63,6 +130,8 @@ int main()
     script[4] ^= 1;
     if (GrappleSprite(lua.data()))
         return 5;
+    if (!TestNativeExit())
+        return 6;
 
     return 0;
 }

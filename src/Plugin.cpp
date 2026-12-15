@@ -1,4 +1,5 @@
 #include "Aim.h"
+#include "Diagnostics.h"
 
 #include <Windows.h>
 
@@ -31,7 +32,7 @@ constexpr DWORD kGrappleDevice = 0xeba968;
 constexpr DWORD kAimPoint = 0x44;
 constexpr DWORD kAimColor = 0xa8;
 constexpr DWORD kCharacterAim = 0xa34;
-constexpr unsigned kFriendlyAimColor = 3;
+constexpr DWORD kExitProcessImport = 0xd930e0;
 
 struct RayHit
 {
@@ -77,6 +78,7 @@ struct Anchor
     WeakTarget target;
     TargetKind kind{};
     unsigned mode{};
+    unsigned color{};
 };
 
 struct Shot
@@ -86,6 +88,7 @@ struct Shot
     Point centre{};
     Anchor anchor{};
     ULONGLONG time{};
+    DWORD focus{};
 };
 
 struct AimRay
@@ -108,6 +111,8 @@ struct AimFrame
     float fov{};
     float speedSquared{};
     grapple::LookMotion look{};
+    ULONGLONG updatedAt{};
+    DWORD focus{};
 };
 
 struct PendingShot
@@ -122,6 +127,8 @@ void* nextFireStart;
 void* nextFire;
 using PlayerAim = void(__thiscall*)(void*);
 std::atomic<PlayerAim> nextPlayerAim{};
+std::atomic<DWORD> focusEpoch{1};
+std::atomic<bool> hudSnagged{};
 LONG bootstrapped;
 bool logging;
 float generalScale = 1.0f;
@@ -297,6 +304,7 @@ void Publish(const Shot& shot)
 {
     AcquireSRWLockExclusive(&shotLock);
     published = shot;
+    hudSnagged.store(shot.owner != nullptr);
     ReleaseSRWLockExclusive(&shotLock);
 }
 
@@ -306,7 +314,44 @@ bool InForeground()
     const HWND foreground = GetForegroundWindow();
     if (foreground)
         GetWindowThreadProcessId(foreground, &process);
-    return process == GetCurrentProcessId();
+    RECT client{};
+    return process == GetCurrentProcessId() && !IsIconic(foreground) && GetClientRect(foreground, &client) &&
+           client.right > client.left && client.bottom > client.top;
+}
+
+bool ActiveFocus(DWORD focus)
+{
+    return !(focus & 1) && focus == focusEpoch.load() && InForeground();
+}
+
+DWORD WINAPI WatchFocus(void*)
+{
+    ULONGLONG foregroundSince{};
+    DWORD focus = focusEpoch.load();
+    for (;;)
+    {
+        const auto now = GetTickCount64();
+        if (!InForeground())
+        {
+            foregroundSince = 0;
+            if (!(focus & 1))
+            {
+                focusEpoch.store(++focus);
+                Log(hudSnagged.load() ? "Lost focus with a retained grapple target." : "Lost focus with no retained grapple target.");
+            }
+        }
+        else if (!foregroundSince)
+        {
+            foregroundSince = now;
+            Log("Game window gained focus.");
+        }
+        else if ((focus & 1) && now - foregroundSince >= 500)
+        {
+            focusEpoch.store(++focus);
+            Log("Game window focus stabilized.");
+        }
+        Sleep(25);
+    }
 }
 
 Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target = nullptr)
@@ -341,8 +386,9 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
 bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction)
 {
     const auto& miss = frame.missedRay;
-    if (!miss.world || !InForeground())
+    if (!miss.world || !ActiveFocus(frame.focus))
         return false;
+    const diagnostics::Stage stage("grapple ray");
     const float cosine = grapple::StockStyleCosine(frame.fov, frame.speedSquared, frame.look.QuickTurn(now),
                                                    generalScale, flickScale);
     Ray candidate{};
@@ -390,13 +436,20 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
         update(sensor, owner);
         return;
     }
-    if (!InForeground())
+    const diagnostics::Stage stage("gameplay aim update");
+    const auto now = GetTickCount64();
+    const auto focus = focusEpoch.load();
+    if (focus != frame.focus || !grapple::Fresh(now, frame.updatedAt, 250) || !ActiveFocus(focus))
     {
         frame = {};
         AcquireSRWLockExclusive(&shotLock);
         published = {};
         pending = {};
+        hudSnagged.store(false);
         ReleaseSRWLockExclusive(&shotLock);
+    }
+    if (!ActiveFocus(focus))
+    {
         update(sensor, owner);
         return;
     }
@@ -404,6 +457,8 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
         frame = {};
     frame.owner = owner;
     frame.sensor = sensor;
+    frame.focus = focus;
+    frame.updatedAt = now;
     frame.missedRay = {};
     frame.fov = 0.0f;
     const auto* camera = Read<const BYTE*>(Address(kCamera));
@@ -429,9 +484,10 @@ Anchor CenteredAnchor(const BYTE* sensor, Contact contact, unsigned mode)
 {
     if (mode != 1 && mode != 3)
         return {};
+    const auto color = Read<unsigned>(sensor, kAimColor);
     const auto* stock = StockTarget(sensor);
     if (!stock)
-        return mode == 3 && allowedTargets[0] ? Anchor{contact, {}, TargetKind::Geometry, mode} : Anchor{};
+        return mode == 3 && allowedTargets[0] ? Anchor{contact, {}, TargetKind::Geometry, mode, color} : Anchor{};
     if (!stock->control)
         return {};
 
@@ -440,16 +496,15 @@ Anchor CenteredAnchor(const BYTE* sensor, Contact contact, unsigned mode)
     Transform transform{};
     if (!live.ReadTransform(transform))
         return {};
-    if (Read<unsigned>(sensor, kAimColor) == kFriendlyAimColor && live.IsType(0x56aec0))
-        return {};
     const auto kind = live.IsType(0x5265b0) ? TargetKind::Vehicles : TargetKind::Objects;
     if (!allowedTargets[static_cast<unsigned>(kind)])
         return {};
-    return {transform.Local(contact), target, kind, mode};
+    return {transform.Local(contact), target, kind, mode, color};
 }
 
 unsigned __fastcall ShowGrappleReticle(void* device, void*)
 {
+    const diagnostics::Stage stage("grapple target validation");
     using Reticle = unsigned(__thiscall*)(void*);
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
     reticleRead = false;
@@ -464,7 +519,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         frame.snapped = false;
         Publish({});
     };
-    if (!reticleRead || !FirstGrapple(owner, device))
+    if (!reticleRead || !ActiveFocus(frame.focus) || !FirstGrapple(owner, device))
     {
         frame.retained = {};
         clear();
@@ -501,7 +556,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         reticleSensor = nullptr;
         if (assisted == frame.retained.mode)
         {
-            Publish({owner, device, centre, frame.retained, now});
+            Publish({owner, device, centre, frame.retained, now, frame.focus});
             if (!frame.snapped)
             {
                 const char* margin = frame.speedSquared >= 9.0f ? "fast movement" :
@@ -560,48 +615,68 @@ const LuaValue* GrappleSprite(const BYTE* lua)
     return sprite->type == 5 || sprite->type == 7 ? sprite : nullptr;
 }
 
-int __cdecl SetGrappleSpritePosition(BYTE* lua)
+int __cdecl SetGrappleSprite(BYTE* lua)
 {
     using PushString = void(__cdecl*)(BYTE*, const char*);
     using PushNumber = void(__cdecl*)(BYTE*, float);
+    using PushValue = void(__cdecl*)(BYTE*, int);
     using TableAccess = void(__cdecl*)(BYTE*, int);
     const auto pushString = reinterpret_cast<PushString>(Address(0xaeb870));
     const auto pushNumber = reinterpret_cast<PushNumber>(Address(0xa9fb20));
+    const auto pushValue = reinterpret_cast<PushValue>(Address(0xaeb260));
     const auto getTable = reinterpret_cast<TableAccess>(Address(0xaeba00));
     const auto setTable = reinterpret_cast<TableAccess>(Address(0xaebc00));
-    const auto* args = Read<const BYTE*>(lua, 0x0c);
-    const float x = Read<float>(args, 0x0c);
-    const float y = Read<float>(args, 0x14);
-
     pushString(lua, "position");
     getTable(lua, 1);
     pushString(lua, "x");
-    pushNumber(lua, x);
-    setTable(lua, 4);
+    pushValue(lua, 2);
+    setTable(lua, 7);
     pushString(lua, "y");
-    pushNumber(lua, y);
-    setTable(lua, 4);
+    pushValue(lua, 3);
+    setTable(lua, 7);
+
+    const auto* args = Read<const LuaValue*>(lua, 0x0c);
+    const float color = Read<float>(&args[5], 4);
+    if (color > 0.0f && args[3].type == 5 && args[4].type == 5)
+    {
+        // The stock script uses mat[4] for the grapple icon and separate materials for gun aim.
+        pushString(lua, "color");
+        getTable(lua, 4);
+        pushValue(lua, 6);
+        getTable(lua, 8);
+        pushString(lua, "mat");
+        getTable(lua, 5);
+        pushNumber(lua, 4.0f);
+        getTable(lua, 10);
+        pushString(lua, "diffuse");
+        pushValue(lua, 9);
+        setTable(lua, 11);
+    }
     return 0;
 }
 
 void __cdecl PositionGrappleSprite(BYTE* lua, int available)
 {
+    const diagnostics::Stage stage("grapple HUD update");
     using PushBoolean = void(__cdecl*)(BYTE*, int);
     const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
     AcquireSRWLockShared(&shotLock);
     const auto shot = published;
     ReleaseSRWLockShared(&shotLock);
-    const auto* sprite = available && shot.owner && grapple::Fresh(GetTickCount64(), shot.time, grapple::kShotMilliseconds)
+    const auto* sprite = available && shot.owner && ActiveFocus(shot.focus) &&
+                         grapple::Fresh(GetTickCount64(), shot.time, grapple::kShotMilliseconds)
         ? GrappleSprite(lua) : nullptr;
     Contact contact{};
-    if (sprite && InForeground() && shot.owner == LocalPlayer() && WorldContact(shot.anchor, contact))
+    if (sprite && shot.owner == LocalPlayer() && WorldContact(shot.anchor, contact))
     {
         struct ScreenPoint { float x, y; } screen{};
         using Project = bool(__thiscall*)(const void*, const Point*, ScreenPoint*, bool);
         const auto* gui = Read<const void*>(Address(0x118fc20));
         const auto* view = Read<const BYTE*>(Address(0x11919f4));
         const auto project = reinterpret_cast<Project>(Address(0x514f60));
-        if (gui && view && Read<const void*>(view, 0x10) && project(gui, &contact.point, &screen, false) &&
+        const auto* call = Read<const LuaCall*>(lua, 0x14);
+        if (call->top - Read<const LuaValue*>(lua, 0x08) >= 7 &&
+            gui && view && Read<const void*>(view, 0x10) && project(gui, &contact.point, &screen, false) &&
             std::isfinite(screen.x) && std::isfinite(screen.y))
         {
             using LuaCallback = int(__cdecl*)(BYTE*);
@@ -611,15 +686,22 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
             using PushNumber = void(__cdecl*)(BYTE*, float);
             const auto pushNumber = reinterpret_cast<PushNumber>(Address(0xa9fb20));
             const LuaValue clip = *sprite;
-            reinterpret_cast<PushClosure>(Address(0xaeb940))(lua, &SetGrappleSpritePosition, 0);
+            const LuaValue variables = sprite[-4];
+            const LuaValue objects = sprite[-3];
+            reinterpret_cast<PushClosure>(Address(0xaeb940))(lua, &SetGrappleSprite, 0);
             auto* top = Read<LuaValue*>(lua, 0x08);
             *top = clip;
             Write(lua, 0x08, top + 1);
             pushNumber(lua, screen.x);
             pushNumber(lua, screen.y);
+            top = Read<LuaValue*>(lua, 0x08);
+            top[0] = variables;
+            top[1] = objects;
+            Write(lua, 0x08, top + 2);
+            pushNumber(lua, static_cast<float>(shot.anchor.color <= 3 ? shot.anchor.color : 0));
             static std::atomic<bool> reported{};
             static std::atomic<bool> reportedError{};
-            if (reinterpret_cast<ProtectedCall>(Address(0xaebde0))(lua, 3, 0, 0) == 0)
+            if (reinterpret_cast<ProtectedCall>(Address(0xaebde0))(lua, 6, 0, 0) == 0)
             {
                 if (!reported.exchange(true))
                     Log("Positioned the grapple HUD icon at the retained target.");
@@ -652,7 +734,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     ReleaseSRWLockShared(&shotLock);
     const auto now = GetTickCount64();
     bool useTarget = false;
-    if (shot.owner == owner && grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) &&
+    if (shot.owner == owner && ActiveFocus(shot.focus) && grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) &&
         FirstGrapple(owner, shot.device))
     {
         const auto* original = Read<const BYTE*>(owner, kCharacterAim);
@@ -685,7 +767,7 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
     const auto& shot = armed.target;
     constexpr ULONGLONG kLaunchWindow = 500;
     if (armed.action != action || shot.owner != owner || !grapple::Fresh(GetTickCount64(), armed.started, kLaunchWindow) ||
-        owner != LocalPlayer() || !InForeground() || Read<BYTE>(action, 0x33) || !FirstGrapple(owner, shot.device))
+        owner != LocalPlayer() || !ActiveFocus(shot.focus) || Read<BYTE>(action, 0x33) || !FirstGrapple(owner, shot.device))
         return native(action, reference, input, dt);
     const auto* original = Read<const BYTE*>(owner, kCharacterAim);
     if (!original)
@@ -743,6 +825,7 @@ void __fastcall ResolveGrapple(void* device, void*)
     const auto resolve = reinterpret_cast<Resolve>(Address(0x76f1d0));
     if (device == shotDevice)
     {
+        const diagnostics::Stage stage("grapple launch");
         if (shotAnchor->kind == TargetKind::Geometry)
         {
             // Fixed anchors use the grapple's private launch point without an object target.
@@ -951,6 +1034,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         return;
 
     // Keep executable code untouched until the game's Steam startup and first local aim update have finished.
+    if (logging)
+        diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
     Log(Install() ? "Grapple Aim Assist installed on the live player controller."
                   : "Grapple Aim Assist could not install its native hooks.");
     SwapPlayerAim(reinterpret_cast<void*>(&AfterPlayerAim), reinterpret_cast<void*>(next));
@@ -1083,6 +1168,13 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         Log("Grapple Aim Assist does not support this game executable.");
         return;
     }
+    const auto focusWatcher = CreateThread(nullptr, 0, &WatchFocus, nullptr, 0, nullptr);
+    if (!focusWatcher)
+    {
+        Log("Grapple Aim Assist could not start its window focus watcher.");
+        return;
+    }
+    CloseHandle(focusWatcher);
     const auto watcher = CreateThread(nullptr, 0, &WaitForPlayer, nullptr, 0, nullptr);
     if (watcher)
     {
