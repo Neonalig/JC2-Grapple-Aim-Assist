@@ -15,6 +15,7 @@ Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the g
 3. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
 4. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
 5. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. If the game closes, save `JC2GrappleAimAssist.log`. The preview records focus changes, exceptions and the game exit stack there.
+6. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
 
 The preview restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 

@@ -56,7 +56,6 @@ int main()
         !SameSurface(moved.World(initial.Local(movingAnchor)), {{18, 1, 0}, {0, 1, 0}}))
         return 10;
 
-    if (StockAimTakesPriority(1.0f, 0, 0) || !StockAimTakesPriority(0.8f, 0, 0) ||
-        !StockAimTakesPriority(1.0f, 3, 0) || !StockAimTakesPriority(1.0f, 0, 3))
+    if (StockAimTakesPriority(0, 0) || !StockAimTakesPriority(3, 0) || !StockAimTakesPriority(0, 3))
         return 11;
 }
