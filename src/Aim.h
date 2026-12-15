@@ -29,7 +29,6 @@ struct Contact
     Point point, normal;
 };
 
-constexpr std::uint64_t kHoldMilliseconds = 180;
 constexpr std::uint64_t kShotMilliseconds = 100;
 
 inline bool Fresh(std::uint64_t now, std::uint64_t then, std::uint64_t window)
@@ -70,13 +69,46 @@ struct LookMotion
     }
 };
 
-inline float StockStyleCosine(float fieldOfView, float speedSquared, bool quickTurn)
+inline float StockStyleCosine(float fieldOfView, float speedSquared, bool quickTurn,
+                              float generalScale = 1.0f, float flickScale = 1.0f)
 {
     // JC3 expresses each retention limit as a fraction of the camera FOV.
     if (speedSquared >= 3.0f * 3.0f)
-        return std::cos(fieldOfView * 0.30f);
-    return std::cos(fieldOfView * (quickTurn ? 0.25f : 0.08f));
+        return std::cos(fieldOfView * 0.30f * generalScale);
+    const float general = 0.08f * generalScale;
+    const float flick = 0.25f * flickScale;
+    return std::cos(fieldOfView * (quickTurn && flick > general ? flick : general));
 }
+
+struct alignas(16) Transform
+{
+    struct Axis { Point vector; float w; };
+    Axis x, y, z, origin;
+
+    bool Valid() const
+    {
+        return std::abs(Dot(x.vector, x.vector) - 1.0f) < 0.05f &&
+               std::abs(Dot(y.vector, y.vector) - 1.0f) < 0.05f &&
+               std::abs(Dot(z.vector, z.vector) - 1.0f) < 0.05f &&
+               std::abs(Dot(x.vector, y.vector)) < 0.05f &&
+               std::abs(Dot(x.vector, z.vector)) < 0.05f &&
+               std::abs(Dot(y.vector, z.vector)) < 0.05f &&
+               std::isfinite(Dot(origin.vector, origin.vector));
+    }
+
+    Contact Local(Contact world) const
+    {
+        const Point delta = world.point - origin.vector;
+        return {{Dot(x.vector, delta), Dot(y.vector, delta), Dot(z.vector, delta)},
+                {Dot(x.vector, world.normal), Dot(y.vector, world.normal), Dot(z.vector, world.normal)}};
+    }
+
+    Contact World(Contact local) const
+    {
+        return {origin.vector + x.vector * local.point.x + y.vector * local.point.y + z.vector * local.point.z,
+                x.vector * local.normal.x + y.vector * local.normal.y + z.vector * local.normal.z};
+    }
+};
 
 inline bool RetentionRay(Ray camera, Point target, float start, float limit, float cosine, Ray& candidate)
 {

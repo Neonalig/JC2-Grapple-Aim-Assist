@@ -1,5 +1,19 @@
 #include "../src/Plugin.cpp"
 
+__declspec(naked) const BYTE* __cdecl InvokeResolverLoad(const BYTE*)
+{
+    __asm {
+        push ebx
+        push esi
+        mov esi, [esp + 12]
+        call ResolverLoad
+        mov eax, ebx
+        pop esi
+        pop ebx
+        ret
+    }
+}
+
 int main()
 {
     std::array<BYTE, 0xb00> owner{};
@@ -63,5 +77,13 @@ int main()
     script[4] ^= 1;
     if (GrappleSprite(lua.data()))
         return 5;
+
+    resolverSensor = alternateAim;
+    result = InvokeResolverLoad(entryAddress);
+    if (result != alternateAim || Read<const BYTE*>(entryAddress, 0x184) != stockAim)
+        return 6;
+    resolverSensor = nullptr;
+    if (ResolverAim(entryAddress) != stockAim)
+        return 7;
     return 0;
 }

@@ -21,7 +21,7 @@ int main()
         SameSurface(original, {{0, 0, 45}, {0, 0, -1}}) ||
         SameSurface(original, {{0, 0, 50}, {0, 1, 0}}))
         return 3;
-    if (!Fresh(1180, 1000, kHoldMilliseconds) || Fresh(1181, 1000, kHoldMilliseconds) ||
+    if (!Fresh(1100, 1000, kShotMilliseconds) || Fresh(1101, 1000, kShotMilliseconds) ||
         Fresh(999, 1000, kShotMilliseconds))
         return 4;
     if (std::abs(StockStyleCosine(1.0f, 8.99f, false) - std::cos(0.08f)) > 0.0001f ||
@@ -41,4 +41,18 @@ int main()
     motion.Sample({1, 0, 0}, 1400, 1.0f);
     if (motion.QuickTurn(1400))
         return 8;
+
+    if (std::abs(StockStyleCosine(1.0f, 0.0f, true, 0.5f, 0.0f) - std::cos(0.04f)) > 0.0001f ||
+        std::abs(StockStyleCosine(1.0f, 0.0f, true, 2.0f, 0.5f) - std::cos(0.16f)) > 0.0001f ||
+        std::abs(StockStyleCosine(1.0f, 0.0f, true, 1.0f, 2.0f) - std::cos(0.50f)) > 0.0001f ||
+        std::abs(StockStyleCosine(1.0f, 9.0f, true, 0.5f, 2.0f) - std::cos(0.15f)) > 0.0001f)
+        return 9;
+
+    const Transform initial{{{1, 0, 0}, 0}, {{0, 1, 0}, 0}, {{0, 0, 1}, 0}, {{10, 0, 0}, 1}};
+    const Transform moved{{{0, 1, 0}, 0}, {{-1, 0, 0}, 0}, {{0, 0, 1}, 0}, {{20, 0, 0}, 1}};
+    const Contact movingAnchor{{11, 2, 0}, {1, 0, 0}};
+    if (!initial.Valid() || !moved.Valid() || Transform{}.Valid() ||
+        !SameSurface(initial.World(initial.Local(movingAnchor)), movingAnchor) ||
+        !SameSurface(moved.World(initial.Local(movingAnchor)), {{18, 1, 0}, {0, 1, 0}}))
+        return 10;
 }
