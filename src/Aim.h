@@ -128,4 +128,9 @@ inline bool SameSurface(Contact previous, Contact current)
     const Point delta = current.point - previous.point;
     return Dot(delta, delta) <= 0.25f * 0.25f && Dot(previous.normal, current.normal) >= 0.8f;
 }
+
+inline bool StockAimTakesPriority(float fraction, unsigned grappleMode, unsigned color)
+{
+    return (fraction >= 0.0f && fraction < 1.0f) || grappleMode != 0 || color != 0;
+}
 }

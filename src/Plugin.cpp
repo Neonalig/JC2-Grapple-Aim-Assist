@@ -29,7 +29,9 @@ constexpr DWORD kPlayerManager = 0x118fb24;
 constexpr DWORD kCamera = 0x11900f8;
 constexpr DWORD kGrappleDevice = 0xeba968;
 constexpr DWORD kAimPoint = 0x44;
+constexpr DWORD kAimColor = 0xa8;
 constexpr DWORD kCharacterAim = 0xa34;
+constexpr unsigned kFriendlyAimColor = 3;
 
 struct RayHit
 {
@@ -86,15 +88,22 @@ struct Shot
     ULONGLONG time{};
 };
 
+struct AimRay
+{
+    void* world{};
+    Ray ray{};
+    float start{}, limit{};
+    int mask{}, mode{};
+    unsigned group{};
+};
+
 struct AimFrame
 {
     const BYTE* owner{};
     const BYTE* sensor{};
     Anchor retained{};
-    Contact probe{};
-    float probeFraction{};
+    AimRay missedRay{};
     bool probing{};
-    bool hasProbe{};
     bool snapped{};
     float fov{};
     float speedSquared{};
@@ -129,7 +138,6 @@ thread_local const BYTE* shotOwner;
 thread_local const void* shotDevice;
 thread_local BYTE* shotAim;
 thread_local const Anchor* shotAnchor;
-thread_local BYTE* resolverSensor;
 thread_local bool shotResolved;
 thread_local bool reticleRead;
 
@@ -152,12 +160,17 @@ void Write(void* object, unsigned offset, const T& value)
     std::memcpy(static_cast<BYTE*>(object) + offset, &value, sizeof(value));
 }
 
+void AssignWeak(TargetLink* destination, const TargetLink& source)
+{
+    using Assign = void*(__thiscall*)(TargetLink*, const TargetLink*);
+    reinterpret_cast<Assign>(Address(0x84f690))(destination, &source);
+}
+
 void WeakTarget::Assign(const TargetLink& other)
 {
     if (link == other)
         return;
-    using AssignWeak = void*(__thiscall*)(TargetLink*, const TargetLink*);
-    reinterpret_cast<AssignWeak>(Address(0x84f690))(&link, &other);
+    AssignWeak(&link, other);
 }
 
 struct LiveTarget
@@ -193,12 +206,12 @@ struct LiveTarget
         return transform.Valid();
     }
 
-    bool IsVehicle() const
+    bool IsType(DWORD lookup) const
     {
         using TypeName = const void*(__cdecl*)();
         using IsType = bool(__thiscall*)(const BYTE*, const void*);
         const auto* vtable = Read<const BYTE*>(strong.object);
-        return Read<IsType>(vtable, 8)(strong.object, reinterpret_cast<TypeName>(Address(0x5265b0))());
+        return Read<IsType>(vtable, 8)(strong.object, reinterpret_cast<TypeName>(Address(lookup))());
     }
 };
 
@@ -287,6 +300,15 @@ void Publish(const Shot& shot)
     ReleaseSRWLockExclusive(&shotLock);
 }
 
+bool InForeground()
+{
+    DWORD process{};
+    const HWND foreground = GetForegroundWindow();
+    if (foreground)
+        GetWindowThreadProcessId(foreground, &process);
+    return process == GetCurrentProcessId();
+}
+
 Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target = nullptr)
 {
     Sensor sensor{};
@@ -306,19 +328,28 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
     if (!frame.probing)
         return hit;
 
-    frame.hasProbe = false;
+    frame.missedRay = {};
     if (frame.fov == 0.0f)
         return hit;
-    const auto now = GetTickCount64();
     if (flickScale != 0.0f)
-        frame.look.Sample(ray->direction, now, frame.fov);
+        frame.look.Sample(ray->direction, GetTickCount64(), frame.fov);
+    if (centre->fraction >= 1.0f && frame.retained.mode)
+        frame.missedRay = {world, *ray, start, limit, mask, mode, group};
+    return hit;
+}
+
+bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction)
+{
+    const auto& miss = frame.missedRay;
+    if (!miss.world || !InForeground())
+        return false;
     const float cosine = grapple::StockStyleCosine(frame.fov, frame.speedSquared, frame.look.QuickTurn(now),
                                                    generalScale, flickScale);
     Ray candidate{};
     Contact expected{};
-    if (centre->fraction < 1.0f || !frame.retained.mode || !WorldContact(frame.retained, expected) ||
-        !grapple::RetentionRay(*ray, expected.point, start, limit, cosine, candidate))
-        return hit;
+    if (!WorldContact(frame.retained, expected) ||
+        !grapple::RetentionRay(miss.ray, expected.point, miss.start, miss.limit, cosine, candidate))
+        return false;
 
     // Use a separate collector with the stock camera filter for the extra ray.
     using Init = void*(__thiscall*)(void*, void*, void*, void*);
@@ -330,24 +361,24 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
     RayHit probe{};
     probe.details.fill(~0u);
     probe.details[0] = probe.details[1] = 0;
-    if (!cast(world, &candidate, start, limit, &probe, probeCollector, mask, mode, group) ||
+    const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
+    if (!cast(miss.world, &candidate, miss.start, miss.limit, &probe, probeCollector, miss.mask, miss.mode, miss.group) ||
         !(probe.fraction >= 0.0f && probe.fraction < 1.0f))
-        return hit;
+        return false;
 
-    const float distance = start + (limit - start) * probe.fraction;
+    const float distance = miss.start + (miss.limit - miss.start) * probe.fraction;
     const Contact current{candidate.origin + candidate.direction * distance, probe.normal};
     if (!grapple::SameSurface(expected, current))
-        return hit;
+        return false;
     if (frame.retained.kind != TargetKind::Geometry)
     {
         const auto* target = RayTarget(probe);
         if (!target || !(*target == frame.retained.target.link))
-            return hit;
+            return false;
     }
-    frame.probe = current;
-    frame.probeFraction = probe.fraction;
-    frame.hasProbe = true;
-    return hit;
+    contact = current;
+    fraction = probe.fraction;
+    return true;
 }
 
 void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
@@ -359,11 +390,21 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
         update(sensor, owner);
         return;
     }
+    if (!InForeground())
+    {
+        frame = {};
+        AcquireSRWLockExclusive(&shotLock);
+        published = {};
+        pending = {};
+        ReleaseSRWLockExclusive(&shotLock);
+        update(sensor, owner);
+        return;
+    }
     if (frame.owner != owner || frame.sensor != sensor)
         frame = {};
     frame.owner = owner;
     frame.sensor = sensor;
-    frame.hasProbe = false;
+    frame.missedRay = {};
     frame.fov = 0.0f;
     const auto* camera = Read<const BYTE*>(Address(kCamera));
     const unsigned index = camera ? Read<unsigned>(camera, 0x10) : 2;
@@ -399,7 +440,9 @@ Anchor CenteredAnchor(const BYTE* sensor, Contact contact, unsigned mode)
     Transform transform{};
     if (!live.ReadTransform(transform))
         return {};
-    const auto kind = live.IsVehicle() ? TargetKind::Vehicles : TargetKind::Objects;
+    if (Read<unsigned>(sensor, kAimColor) == kFriendlyAimColor && live.IsType(0x56aec0))
+        return {};
+    const auto kind = live.IsType(0x5265b0) ? TargetKind::Vehicles : TargetKind::Objects;
     if (!allowedTargets[static_cast<unsigned>(kind)])
         return {};
     return {transform.Local(contact), target, kind, mode};
@@ -433,25 +476,26 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const float fraction = Read<float>(sensor, 0x18);
     const auto centre = Read<Point>(sensor, kAimPoint);
     const bool directHit = fraction >= 0.0f && fraction < 1.0f;
-    const auto* stock = StockTarget(sensor);
-    if (directHit || (normal && stock && !(*stock == frame.retained.target.link)))
+    if (grapple::StockAimTakesPriority(fraction, normal, Read<unsigned>(sensor, kAimColor)))
     {
         frame.retained = directHit ? CenteredAnchor(sensor, {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
         clear();
         return normal;
     }
 
-    if (frame.hasProbe)
+    Contact contact{};
+    float probeFraction{};
+    if (ProbeRetained(now, contact, probeFraction))
     {
         const LiveTarget live(frame.retained.target);
-        const SensorTarget target{frame.retained.target.link, 0, &frame.probe.point};
+        const SensorTarget target{frame.retained.target.link, 0, &contact.point};
         if (frame.retained.kind != TargetKind::Geometry && !live.strong.object)
         {
             frame.retained = {};
             clear();
             return normal;
         }
-        const auto probe = ProbeSensor(frame.probe, frame.probeFraction, live.strong.object ? &target : nullptr);
+        const auto probe = ProbeSensor(contact, probeFraction, live.strong.object ? &target : nullptr);
         reticleSensor = probe.data();
         const unsigned assisted = native(device);
         reticleSensor = nullptr;
@@ -550,7 +594,7 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     const auto* sprite = available && shot.owner && grapple::Fresh(GetTickCount64(), shot.time, grapple::kShotMilliseconds)
         ? GrappleSprite(lua) : nullptr;
     Contact contact{};
-    if (sprite && shot.owner == LocalPlayer() && WorldContact(shot.anchor, contact))
+    if (sprite && InForeground() && shot.owner == LocalPlayer() && WorldContact(shot.anchor, contact))
     {
         struct ScreenPoint { float x, y; } screen{};
         using Project = bool(__thiscall*)(const void*, const Point*, ScreenPoint*, bool);
@@ -641,7 +685,7 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
     const auto& shot = armed.target;
     constexpr ULONGLONG kLaunchWindow = 500;
     if (armed.action != action || shot.owner != owner || !grapple::Fresh(GetTickCount64(), armed.started, kLaunchWindow) ||
-        owner != LocalPlayer() || Read<BYTE>(action, 0x33) || !FirstGrapple(owner, shot.device))
+        owner != LocalPlayer() || !InForeground() || Read<BYTE>(action, 0x33) || !FirstGrapple(owner, shot.device))
         return native(action, reference, input, dt);
     const auto* original = Read<const BYTE*>(owner, kCharacterAim);
     if (!original)
@@ -708,21 +752,32 @@ void __fastcall ResolveGrapple(void* device, void*)
         {
             const auto point = Read<Point>(shotAim, kAimPoint);
             const SensorTarget target{shotAnchor->target.link, 0, &point};
-            auto sensor = ProbeSensor({point, {}}, 0.0f, &target);
-            resolverSensor = sensor.data();
-            resolve(device);
-            resolverSensor = nullptr;
+            auto* manager = Read<BYTE*>(Address(kPlayerManager));
+            auto* entry = manager ? Read<BYTE*>(manager, 0x3570) : nullptr;
+            const auto* nativeSensor = entry ? Read<const BYTE*>(entry, 0x184) : nullptr;
+            if (nativeSensor)
+            {
+                // Keep the stock sensor values while the native resolver reads the private target.
+                alignas(TargetLink) std::array<BYTE, kAimColor + sizeof(unsigned)> sensor;
+                std::memcpy(sensor.data(), nativeSensor, sensor.size());
+                auto* rayReference = reinterpret_cast<TargetLink*>(sensor.data() + 0x34);
+                const auto originalRay = *rayReference;
+                *rayReference = {};
+                AssignWeak(rayReference, originalRay);
+                Write(sensor.data(), 0x3c, &target);
+                Write(entry, 0x184, sensor.data());
+                resolve(device);
+                Write(entry, 0x184, nativeSensor);
+                AssignWeak(rayReference, {});
+            }
+            else
+                resolve(device);
         }
         shotResolved = true;
         Log("Resolved a grapple shot at the retained target.");
         return;
     }
     resolve(device);
-}
-
-const BYTE* __cdecl ResolverAim(const BYTE* entry)
-{
-    return resolverSensor ? resolverSensor : Read<const BYTE*>(entry, 0x184);
 }
 
 const BYTE* __cdecl CharacterAim(const BYTE* owner)
@@ -756,7 +811,6 @@ const BYTE* __cdecl CharacterAim(const BYTE* owner)
         RESTORE_AIM_STATE(savedOffset) \
     }
 AIM_THUNK(ReticleLoad, ReticleAim, 4)
-AIM_THUNK(ResolverLoad, ResolverAim, 16)
 AIM_THUNK(ShotLoadEax, CharacterAim, 28)
 AIM_THUNK(ShotLoadEcx, CharacterAim, 24)
 AIM_THUNK(ShotLoadEdx, CharacterAim, 20)
@@ -797,7 +851,6 @@ bool Install()
         RedirectCall(0x75fa53, kGrappleReticle, reinterpret_cast<Hook>(&ShowGrappleReticle)),
         RedirectCall(0xa39b57, 0xa9fb10, reinterpret_cast<Hook>(&PositionGrappleSprite)),
         {0x764d39, reinterpret_cast<Hook>(&ReticleLoad), 0xe8, {0x8b, 0xb6, 0x84, 1, 0, 0}, 6},
-        {0x76f242, reinterpret_cast<Hook>(&ResolverLoad), 0xe8, {0x8b, 0x9e, 0x84, 1, 0, 0}, 6},
         RedirectCall(0x61d9e3, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61e009, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
