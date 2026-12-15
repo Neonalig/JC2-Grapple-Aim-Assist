@@ -20,6 +20,8 @@ Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the g
 
 To check the game with the diagnostics alone, set `TraceOnly=1` and `Logging=1`, restart, and repeat the test in the same display mode. The log should say `Trace-only mode is active`. Restore `TraceOnly=0` for the full mod.
 
+Set `TraceOnly=0` and `DiagnosticMode=HooksOnly` to install the gameplay and HUD hooks with stock behavior. Alt-Tab after the log says `Hooks-only mode is active`. If the game stays open, try `DiagnosticMode=NoHud`. This keeps grapple retention and firing active with the stock icon position and color. Hold a snag and Alt-Tab again. Restore `DiagnosticMode=Full` for regular gameplay.
+
 To test borderless windowed mode with the full mod, add `/windowed /borderless` to JC2's Steam launch options and restart.
 
 To uninstall, exit the game and remove the ASI and INI.

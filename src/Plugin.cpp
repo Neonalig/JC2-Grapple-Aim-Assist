@@ -46,6 +46,7 @@ static_assert(offsetof(RayHit, fraction) == 0x10);
 using Sensor = std::array<BYTE, 0x70>;
 
 enum class TargetKind : unsigned { Geometry, Objects, Vehicles };
+enum class DiagnosticMode { Full, HooksOnly, NoHud };
 
 struct TargetLink
 {
@@ -132,6 +133,7 @@ std::atomic<bool> hudSnagged{};
 LONG bootstrapped;
 bool logging;
 bool traceOnly;
+DiagnosticMode diagnosticMode;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
 std::array<bool, 3> allowedTargets{true, true, true};
@@ -452,7 +454,7 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
 {
     using Update = void(__thiscall*)(const BYTE*, const BYTE*);
     const auto update = reinterpret_cast<Update>(Address(kAimUpdate));
-    if (!owner || owner != LocalPlayer())
+    if (diagnosticMode == DiagnosticMode::HooksOnly || !owner || owner != LocalPlayer())
     {
         update(sensor, owner);
         return;
@@ -530,6 +532,8 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
     reticleRead = false;
     const unsigned normal = native(device);
+    if (diagnosticMode == DiagnosticMode::HooksOnly)
+        return normal;
     const auto* owner = LocalPlayer();
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
         return normal;
@@ -681,6 +685,11 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     const diagnostics::Stage stage("grapple HUD update");
     using PushBoolean = void(__cdecl*)(BYTE*, int);
     const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
+    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    {
+        pushBoolean(lua, available);
+        return;
+    }
     AcquireSRWLockShared(&shotLock);
     const auto shot = published;
     ReleaseSRWLockShared(&shotLock);
@@ -742,6 +751,11 @@ void __fastcall StartFire(void* action, void*, const void* reference)
 {
     using Start = void(__thiscall*)(void*, const void*);
     const auto native = reinterpret_cast<Start>(nextFireStart);
+    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    {
+        native(action, reference);
+        return;
+    }
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
     if (!owner || owner != LocalPlayer())
@@ -777,6 +791,8 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
 {
     using Update = bool(__thiscall*)(void*, const void*, void*, float);
     const auto native = reinterpret_cast<Update>(nextFire);
+    if (diagnosticMode == DiagnosticMode::HooksOnly)
+        return native(action, reference, input, dt);
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
     if (!owner || shotOwner == owner)
@@ -953,7 +969,8 @@ bool Install()
         RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x75fa53, kGrappleReticle, reinterpret_cast<Hook>(&ShowGrappleReticle)),
-        RedirectCall(0xa39b57, 0xa9fb10, reinterpret_cast<Hook>(&PositionGrappleSprite)),
+        RedirectCall(0xa39b57, 0xa9fb10, diagnosticMode != DiagnosticMode::NoHud ?
+                     reinterpret_cast<Hook>(&PositionGrappleSprite) : nullptr),
         {0x764d39, reinterpret_cast<Hook>(&ReticleLoad), 0xe8, {0x8b, 0xb6, 0x84, 1, 0, 0}, 6},
         RedirectCall(0x61d9e3, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
@@ -972,6 +989,8 @@ bool Install()
     };
     for (const auto& patch : patches)
     {
+        if (!patch.redirect)
+            continue;
         if (std::memcmp(Address(patch.va), patch.expected.data(), patch.size) != 0)
         {
             char reason[100];
@@ -1004,17 +1023,19 @@ bool Install()
     nextFire = stub + stubSize;
 
     unsigned opened = 0;
-    for (auto& patch : patches)
+    for (; opened < ARRAYSIZE(patches); ++opened)
     {
-        if (!VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
+        auto& patch = patches[opened];
+        if (patch.redirect && !VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
             break;
-        ++opened;
     }
     const bool ready = opened == ARRAYSIZE(patches);
     if (ready)
     {
         for (const auto& patch : patches)
         {
+            if (!patch.redirect)
+                continue;
             auto* site = Address(patch.va);
             site[0] = patch.opcode;
             Write(site, 1, Relative(site, patch.redirect));
@@ -1026,7 +1047,8 @@ bool Install()
     while (opened)
     {
         const auto& patch = patches[--opened];
-        VirtualProtect(Address(patch.va), patch.size, patch.protection, &unused);
+        if (patch.redirect)
+            VirtualProtect(Address(patch.va), patch.size, patch.protection, &unused);
     }
     if (!ready)
         VirtualFree(stub, 0, MEM_RELEASE);
@@ -1062,6 +1084,10 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         char message[96];
         std::snprintf(message, sizeof(message), "Grapple Aim Assist installed on the live player thread %lu.", GetCurrentThreadId());
         Log(message);
+        if (diagnosticMode == DiagnosticMode::HooksOnly)
+            Log("Hooks-only mode is active. Gameplay and HUD calls use stock behavior.");
+        else if (diagnosticMode == DiagnosticMode::NoHud)
+            Log("No-HUD mode is active. Grapple retention is enabled and the HUD position and color are stock.");
     }
     else
     {
@@ -1176,6 +1202,14 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     if (logging)
         DeleteFileW(logPath);
     wchar_t value[32];
+    if (logging)
+    {
+        GetPrivateProfileStringW(L"GrappleAimAssist", L"DiagnosticMode", L"Full", value, ARRAYSIZE(value), ini);
+        if (_wcsicmp(value, L"HooksOnly") == 0)
+            diagnosticMode = DiagnosticMode::HooksOnly;
+        else if (_wcsicmp(value, L"NoHud") == 0)
+            diagnosticMode = DiagnosticMode::NoHud;
+    }
     const auto scale = [&](const wchar_t* key, bool canTurnOff) {
         GetPrivateProfileStringW(L"GrappleAimAssist", key, L"Normal", value, ARRAYSIZE(value), ini);
         if (_wcsicmp(value, L"Half") == 0)
