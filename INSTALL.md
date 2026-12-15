@@ -16,6 +16,8 @@ Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the g
 4. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
 5. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. If the game closes, save `JC2GrappleAimAssist.log`. The preview records focus changes, exceptions and the game exit stack there.
 
+The preview restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
+
 ## Alt-Tab Isolation
 
 To check the game with the diagnostics alone, set `TraceOnly=1` and `Logging=1`, restart, and repeat the test in the same display mode. The log should say `Trace-only mode is active`. Restore `TraceOnly=0` for the full mod.

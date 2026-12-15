@@ -2,12 +2,15 @@
 #include "Diagnostics.h"
 
 #include <Windows.h>
+#include <CommCtrl.h>
+#include <TlHelp32.h>
 
 #include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <vector>
 
 namespace
 {
@@ -130,6 +133,7 @@ using PlayerAim = void(__thiscall*)(void*);
 std::atomic<PlayerAim> nextPlayerAim{};
 std::atomic<DWORD> focusEpoch{1};
 std::atomic<bool> hudSnagged{};
+std::atomic<DWORD> gameplayThread{};
 LONG bootstrapped;
 bool logging;
 bool traceOnly;
@@ -311,6 +315,21 @@ void Publish(const Shot& shot)
     ReleaseSRWLockExclusive(&shotLock);
 }
 
+void ResetAim()
+{
+    frame = {};
+    AcquireSRWLockExclusive(&shotLock);
+    published = {};
+    pending = {};
+    hudSnagged.store(false);
+    ReleaseSRWLockExclusive(&shotLock);
+}
+
+bool OnGameplayThread()
+{
+    return gameplayThread.load() == GetCurrentThreadId();
+}
+
 bool InForeground()
 {
     DWORD process{};
@@ -454,7 +473,7 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
 {
     using Update = void(__thiscall*)(const BYTE*, const BYTE*);
     const auto update = reinterpret_cast<Update>(Address(kAimUpdate));
-    if (diagnosticMode == DiagnosticMode::HooksOnly || !owner || owner != LocalPlayer())
+    if (!OnGameplayThread() || diagnosticMode == DiagnosticMode::HooksOnly || !owner || owner != LocalPlayer())
     {
         update(sensor, owner);
         return;
@@ -463,14 +482,7 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     const auto now = GetTickCount64();
     const auto focus = focusEpoch.load();
     if (focus != frame.focus || !grapple::Fresh(now, frame.updatedAt, 250) || !ActiveFocus(focus))
-    {
-        frame = {};
-        AcquireSRWLockExclusive(&shotLock);
-        published = {};
-        pending = {};
-        hudSnagged.store(false);
-        ReleaseSRWLockExclusive(&shotLock);
-    }
+        ResetAim();
     if (!ActiveFocus(focus))
     {
         update(sensor, owner);
@@ -532,7 +544,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
     reticleRead = false;
     const unsigned normal = native(device);
-    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    if (!OnGameplayThread() || diagnosticMode == DiagnosticMode::HooksOnly)
         return normal;
     const auto* owner = LocalPlayer();
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
@@ -685,7 +697,7 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     const diagnostics::Stage stage("grapple HUD update");
     using PushBoolean = void(__cdecl*)(BYTE*, int);
     const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
-    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    if (!OnGameplayThread() || diagnosticMode == DiagnosticMode::HooksOnly)
     {
         pushBoolean(lua, available);
         return;
@@ -751,7 +763,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
 {
     using Start = void(__thiscall*)(void*, const void*);
     const auto native = reinterpret_cast<Start>(nextFireStart);
-    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    if (!OnGameplayThread() || diagnosticMode == DiagnosticMode::HooksOnly)
     {
         native(action, reference);
         return;
@@ -791,7 +803,7 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
 {
     using Update = bool(__thiscall*)(void*, const void*, void*, float);
     const auto native = reinterpret_cast<Update>(nextFire);
-    if (diagnosticMode == DiagnosticMode::HooksOnly)
+    if (!OnGameplayThread() || diagnosticMode == DiagnosticMode::HooksOnly)
         return native(action, reference, input, dt);
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
@@ -905,7 +917,7 @@ const BYTE* __cdecl CharacterAim(const BYTE* owner)
     return shotOwner == owner ? shotAim : Read<const BYTE*>(owner, kCharacterAim);
 }
 
-// The patched MOV instructions preserve registers, flags and the floating-point state.
+// Return past the entire MOV so a suspended thunk can finish after the original bytes are restored.
 #define SAVE_AIM_STATE \
         __asm pushfd \
         __asm pushad \
@@ -916,6 +928,7 @@ const BYTE* __cdecl CharacterAim(const BYTE* owner)
         __asm cld
 #define RESTORE_AIM_STATE(savedOffset) \
         __asm mov [ebp + savedOffset], eax \
+        __asm inc dword ptr [ebp + 36] \
         __asm fxrstor [esp] \
         __asm mov esp, ebp \
         __asm popad \
@@ -954,6 +967,13 @@ DWORD Relative(const void* from, const void* target)
     return reinterpret_cast<DWORD>(target) - (reinterpret_cast<DWORD>(from) + 5);
 }
 
+std::array<BYTE, 6> Replacement(const Patch& patch)
+{
+    std::array<BYTE, 6> bytes{patch.opcode, 0, 0, 0, 0, 0x90};
+    Write(bytes.data(), 1, Relative(Address(patch.va), patch.redirect));
+    return bytes;
+}
+
 Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
 {
     Patch patch{va, redirect, 0xe8, {0xe8}, 5};
@@ -961,10 +981,104 @@ Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
     return patch;
 }
 
-bool Install()
+template<size_t Count>
+bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
+{
+    const DWORD process = GetCurrentProcessId();
+    const DWORD currentThread = GetCurrentThreadId();
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return false;
+
+    std::vector<HANDLE> threads;
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    bool ready = Thread32First(snapshot, &entry) != FALSE;
+    if (ready)
+    {
+        do
+        {
+            if (entry.th32OwnerProcessID != process || entry.th32ThreadID == currentThread)
+                continue;
+            const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, FALSE, entry.th32ThreadID);
+            if (thread)
+                threads.push_back(thread);
+            else if (GetLastError() != ERROR_INVALID_PARAMETER)
+                ready = false;
+        } while (ready && Thread32Next(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+
+    // A physics or render worker must never fetch an instruction while its bytes are being restored.
+    std::vector<HANDLE> paused;
+    paused.reserve(threads.size());
+    for (const auto thread : threads)
+    {
+        if (!ready)
+            break;
+        if (SuspendThread(thread) == DWORD(-1))
+        {
+            if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0)
+                continue;
+            ready = false;
+            break;
+        }
+        paused.push_back(thread);
+        CONTEXT context{};
+        context.ContextFlags = CONTEXT_CONTROL;
+        if (!GetThreadContext(thread, &context))
+        {
+            ready = false;
+            break;
+        }
+        for (const auto& patch : patches)
+        {
+            const auto site = reinterpret_cast<DWORD>(Address(patch.va));
+            if (patch.redirect && context.Eip >= site && context.Eip - site < patch.size)
+            {
+                ready = false;
+                break;
+            }
+        }
+    }
+
+    if (ready)
+    {
+        for (const auto& patch : patches)
+        {
+            if (!patch.redirect)
+                continue;
+            const auto before = enable ? patch.expected : Replacement(patch);
+            if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
+            {
+                ready = false;
+                break;
+            }
+        }
+    }
+    if (ready)
+    {
+        for (const auto& patch : patches)
+        {
+            if (patch.redirect)
+            {
+                const auto bytes = enable ? Replacement(patch) : patch.expected;
+                std::memcpy(Address(patch.va), bytes.data(), patch.size);
+            }
+        }
+        FlushInstructionCache(GetCurrentProcess(), image, kImageSize);
+    }
+    for (auto thread = paused.rbegin(); thread != paused.rend(); ++thread)
+        ResumeThread(*thread);
+    for (const auto thread : threads)
+        CloseHandle(thread);
+    return ready;
+}
+
+bool SetGameplayHooks(bool enable)
 {
     using Hook = const void*;
-    Patch patches[]{
+    static Patch patches[]{
         RedirectCall(0x5df8aa, kAimUpdate, reinterpret_cast<Hook>(&ObserveAim)),
         RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
@@ -991,7 +1105,8 @@ bool Install()
     {
         if (!patch.redirect)
             continue;
-        if (std::memcmp(Address(patch.va), patch.expected.data(), patch.size) != 0)
+        const auto before = enable ? patch.expected : Replacement(patch);
+        if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
         {
             char reason[100];
             std::snprintf(reason, sizeof(reason), "Unexpected native instruction at %08lX.", patch.va);
@@ -1000,27 +1115,30 @@ bool Install()
         }
     }
 
-    constexpr unsigned stubSize = 11;
-    auto* stub = static_cast<BYTE*>(VirtualAlloc(nullptr, stubSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-    if (!stub)
-        return false;
-    for (unsigned i = 0; i < 2; ++i)
-    {
-        const auto& patch = patches[ARRAYSIZE(patches) - 2 + i];
-        auto* entry = stub + i * stubSize;
-        std::memcpy(entry, patch.expected.data(), patch.size);
-        entry[6] = 0xe9;
-        Write(entry, 7, Relative(entry + 6, Address(patch.va + patch.size)));
-    }
     DWORD unused{};
-    if (!VirtualProtect(stub, stubSize * 2, PAGE_EXECUTE_READ, &unused))
+    if (enable && !nextFireStart)
     {
-        VirtualFree(stub, 0, MEM_RELEASE);
-        return false;
+        constexpr unsigned stubSize = 11;
+        auto* stub = static_cast<BYTE*>(VirtualAlloc(nullptr, stubSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!stub)
+            return false;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            const auto& patch = patches[ARRAYSIZE(patches) - 2 + i];
+            auto* entry = stub + i * stubSize;
+            std::memcpy(entry, patch.expected.data(), patch.size);
+            entry[6] = 0xe9;
+            Write(entry, 7, Relative(entry + 6, Address(patch.va + patch.size)));
+        }
+        if (!VirtualProtect(stub, stubSize * 2, PAGE_EXECUTE_READ, &unused))
+        {
+            VirtualFree(stub, 0, MEM_RELEASE);
+            return false;
+        }
+        FlushInstructionCache(GetCurrentProcess(), stub, stubSize * 2);
+        nextFireStart = stub;
+        nextFire = stub + stubSize;
     }
-    FlushInstructionCache(GetCurrentProcess(), stub, stubSize * 2);
-    nextFireStart = stub;
-    nextFire = stub + stubSize;
 
     unsigned opened = 0;
     for (; opened < ARRAYSIZE(patches); ++opened)
@@ -1029,29 +1147,13 @@ bool Install()
         if (patch.redirect && !VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
             break;
     }
-    const bool ready = opened == ARRAYSIZE(patches);
-    if (ready)
-    {
-        for (const auto& patch : patches)
-        {
-            if (!patch.redirect)
-                continue;
-            auto* site = Address(patch.va);
-            site[0] = patch.opcode;
-            Write(site, 1, Relative(site, patch.redirect));
-            if (patch.size == 6)
-                site[5] = 0x90;
-        }
-        FlushInstructionCache(GetCurrentProcess(), image, kImageSize);
-    }
+    const bool ready = opened == ARRAYSIZE(patches) && WriteGameplayPatches(patches, enable);
     while (opened)
     {
         const auto& patch = patches[--opened];
         if (patch.redirect)
             VirtualProtect(Address(patch.va), patch.size, patch.protection, &unused);
     }
-    if (!ready)
-        VirtualFree(stub, 0, MEM_RELEASE);
     return ready;
 }
 
@@ -1067,22 +1169,97 @@ bool SwapPlayerAim(void* expected, void* replacement)
     return changed;
 }
 
+HWND gameplayWindow;
+bool gameplayHooks;
+bool resetBeforeRearming;
+ULONGLONG rearmAfter;
+unsigned rearmAttempts;
+
+void SuspendGameplayHooks()
+{
+    resetBeforeRearming = true;
+    rearmAfter = GetTickCount64() + 500;
+    rearmAttempts = 0;
+    if (!gameplayHooks)
+        return;
+    for (unsigned attempt = 0; attempt < 3; ++attempt)
+    {
+        if (SetGameplayHooks(false))
+        {
+            gameplayHooks = false;
+            Log("Restored stock grapple instructions before the window transition.");
+            return;
+        }
+        Sleep(0);
+    }
+    Log("Could not restore stock grapple instructions before the window transition.");
+}
+
+bool WindowTransition(UINT message, WPARAM state)
+{
+    return (message == WM_ACTIVATEAPP && !state) || (message == WM_ACTIVATE && LOWORD(state) == WA_INACTIVE) ||
+           message == WM_KILLFOCUS || message == WM_SIZE || message == WM_DISPLAYCHANGE || message == WM_NCDESTROY;
+}
+
+LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPARAM data, UINT_PTR id, DWORD_PTR)
+{
+    if (WindowTransition(message, state))
+        SuspendGameplayHooks();
+    if (message == WM_NCDESTROY)
+    {
+        RemoveWindowSubclass(window, &GameplayWindowProc, id);
+        gameplayWindow = nullptr;
+    }
+    return DefSubclassProc(window, message, state, data);
+}
+
 void __fastcall AfterPlayerAim(void* controller, void*)
 {
     const auto next = nextPlayerAim.load();
+    const DWORD thread = GetCurrentThreadId();
+    const DWORD attachedThread = gameplayThread.load();
+    if (attachedThread && attachedThread != thread)
+    {
+        next(controller);
+        return;
+    }
+    if (OnGameplayThread() && gameplayHooks && !InForeground())
+        SuspendGameplayHooks();
     next(controller);
+
     const auto* owner = LocalPlayer();
-    if (!owner || Read<const BYTE*>(controller, 0x40) != owner || !PlayerDevice(owner) ||
-        InterlockedCompareExchange(&bootstrapped, 1, 0) != 0)
+    if (!owner || Read<const BYTE*>(controller, 0x40) != owner || !PlayerDevice(owner))
+        return;
+    if (InterlockedCompareExchange(&bootstrapped, 1, 0) == 0 && logging)
+        diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
+
+    const auto focus = focusEpoch.load();
+    if (!ActiveFocus(focus))
+        return;
+    if (!gameplayWindow)
+    {
+        const HWND foreground = GetForegroundWindow();
+        const HWND window = foreground ? GetAncestor(foreground, GA_ROOT) : nullptr;
+        if (!window || GetWindowThreadProcessId(window, nullptr) != thread ||
+            !SetWindowSubclass(window, &GameplayWindowProc, 1, 0))
+            return;
+        gameplayThread.store(thread);
+        gameplayWindow = window;
+    }
+    if (!OnGameplayThread() || gameplayHooks || GetTickCount64() < rearmAfter || rearmAttempts >= 3)
         return;
 
-    // Keep executable code untouched until the game's Steam startup and first local aim update have finished.
-    if (logging)
-        diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
-    if (Install())
+    // The first resumed gameplay update has completed with the original instructions.
+    if (resetBeforeRearming)
     {
+        ResetAim();
+        resetBeforeRearming = false;
+    }
+    if (SetGameplayHooks(true))
+    {
+        gameplayHooks = true;
         char message[96];
-        std::snprintf(message, sizeof(message), "Grapple Aim Assist installed on the live player thread %lu.", GetCurrentThreadId());
+        std::snprintf(message, sizeof(message), "Grapple Aim Assist armed on window and gameplay thread %lu.", thread);
         Log(message);
         if (diagnosticMode == DiagnosticMode::HooksOnly)
             Log("Hooks-only mode is active. Gameplay and HUD calls use stock behavior.");
@@ -1091,9 +1268,10 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     }
     else
     {
+        ++rearmAttempts;
+        rearmAfter = GetTickCount64() + 500;
         Log("Grapple Aim Assist could not install its native hooks.");
     }
-    SwapPlayerAim(reinterpret_cast<void*>(&AfterPlayerAim), reinterpret_cast<void*>(next));
 }
 
 bool SupportedAim(const void* aim)

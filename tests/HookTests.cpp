@@ -55,6 +55,42 @@ bool TestNativeExit()
     DeleteFileW(log);
     return passed;
 }
+
+DWORD WINAPI WaitForPatchTest(LPVOID event)
+{
+    WaitForSingleObject(event, INFINITE);
+    return 0;
+}
+
+bool TestPatchRestore()
+{
+    auto* memory = static_cast<BYTE*>(VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!memory)
+        return false;
+    const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HANDLE worker = event ? CreateThread(nullptr, 0, &WaitForPatchTest, event, 0, nullptr) : nullptr;
+    bool passed = false;
+    if (worker)
+    {
+        image = memory;
+        Patch patches[]{{kPreferredBase + 16, memory + 128, 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6}};
+        const auto original = patches[0].expected;
+        const auto replacement = Replacement(patches[0]);
+        std::memcpy(memory + 16, original.data(), original.size());
+        passed = WriteGameplayPatches(patches, true) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
+                 WriteGameplayPatches(patches, false) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
+        memory[16] = 0xcc;
+        passed = passed && !WriteGameplayPatches(patches, true) && memory[16] == 0xcc;
+        image = nullptr;
+        SetEvent(event);
+        WaitForSingleObject(worker, INFINITE);
+        CloseHandle(worker);
+    }
+    if (event)
+        CloseHandle(event);
+    VirtualFree(memory, 0, MEM_RELEASE);
+    return passed;
+}
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -88,6 +124,7 @@ int wmain(int argc, wchar_t** argv)
         movd xmm0, eax
         stc
         call ShotLoadEax
+        nop
         setc carry
         mov result, eax
         movd restored, xmm0
@@ -100,6 +137,7 @@ int wmain(int argc, wchar_t** argv)
     __asm {
         mov esi, ownerAddress
         call ShotLoadEsi
+        nop
         mov result, esi
     }
     if (result != alternateAim || Read<const BYTE*>(ownerAddress, kCharacterAim) != stockAim)
@@ -110,6 +148,7 @@ int wmain(int argc, wchar_t** argv)
     __asm {
         mov esi, entryAddress
         call ReticleLoad
+        nop
         mov result, esi
     }
     if (result != alternateAim || Read<const BYTE*>(entryAddress, 0x184) != stockAim || !reticleRead)
@@ -132,6 +171,12 @@ int wmain(int argc, wchar_t** argv)
         return 5;
     if (!TestNativeExit())
         return 6;
+    if (!WindowTransition(WM_ACTIVATEAPP, FALSE) || !WindowTransition(WM_ACTIVATE, WA_INACTIVE) ||
+        !WindowTransition(WM_SIZE, SIZE_MINIMIZED) || !WindowTransition(WM_SIZE, SIZE_RESTORED) ||
+        WindowTransition(WM_ACTIVATEAPP, TRUE) || WindowTransition(WM_PAINT, 0))
+        return 7;
+    if (!TestPatchRestore())
+        return 8;
 
     return 0;
 }
