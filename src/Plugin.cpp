@@ -1,0 +1,563 @@
+#include "Aim.h"
+
+#include <Windows.h>
+
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+
+namespace
+{
+using grapple::Contact;
+using grapple::Point;
+using grapple::Ray;
+
+constexpr DWORD kPreferredBase = 0x400000;
+constexpr DWORD kTimestamp = 0x4c1b5791;
+constexpr DWORD kImageSize = 0x10d2000;
+constexpr DWORD kAimUpdate = 0x7036d0;
+constexpr DWORD kCastRay = 0x9a9a50;
+constexpr DWORD kGrappleReticle = 0x764c90;
+constexpr DWORD kFireStart = 0x79dcb0;
+constexpr DWORD kFireUpdate = 0x61d6b0;
+constexpr DWORD kPlayerManager = 0x118fb24;
+constexpr DWORD kGrappleDevice = 0xeba968;
+constexpr DWORD kAimPoint = 0x44;
+constexpr DWORD kCharacterAim = 0xa34;
+
+struct RayHit
+{
+    const void* object{};
+    Point normal{};
+    float fraction{1.0f};
+    std::array<std::uint32_t, 7> details{};
+};
+static_assert(offsetof(RayHit, fraction) == 0x10);
+
+using Sensor = std::array<BYTE, 0x70>;
+
+struct Shot
+{
+    const BYTE* owner{};
+    const void* device{};
+    Point centre{};
+    Contact contact{};
+    ULONGLONG time{};
+};
+
+struct AimFrame
+{
+    const BYTE* owner{};
+    const BYTE* sensor{};
+    Contact retained{};
+    ULONGLONG retainedAt{};
+    Contact probe{};
+    float probeFraction{};
+    bool probing{};
+    bool hasProbe{};
+    bool snapped{};
+};
+
+struct PendingShot
+{
+    const void* action{};
+    Shot target{};
+    ULONGLONG started{};
+};
+
+BYTE* image;
+void* nextFireStart;
+void* nextFire;
+bool logging;
+float snapCosine;
+wchar_t logPath[MAX_PATH];
+LONG initialized;
+SRWLOCK shotLock = SRWLOCK_INIT;
+Shot published;
+PendingShot pending;
+thread_local AimFrame frame;
+thread_local const BYTE* reticleSensor;
+thread_local const BYTE* shotOwner;
+thread_local const void* shotDevice;
+thread_local BYTE* shotAim;
+thread_local bool shotResolved;
+thread_local bool reticleRead;
+
+BYTE* Address(DWORD va)
+{
+    return image + (va - kPreferredBase);
+}
+
+template<class T>
+T Read(const void* object, unsigned offset = 0)
+{
+    T value;
+    std::memcpy(&value, static_cast<const BYTE*>(object) + offset, sizeof(value));
+    return value;
+}
+
+template<class T>
+void Write(void* object, unsigned offset, const T& value)
+{
+    std::memcpy(static_cast<BYTE*>(object) + offset, &value, sizeof(value));
+}
+
+void Log(const char* message)
+{
+    if (!logging)
+        return;
+    FILE* file{};
+    if (_wfopen_s(&file, logPath, L"a") == 0)
+    {
+        std::fprintf(file, "[%llu] %s\n", GetTickCount64(), message);
+        std::fclose(file);
+    }
+}
+
+const BYTE* LocalPlayer()
+{
+    const auto* manager = Read<const BYTE*>(Address(kPlayerManager));
+    const auto* entry = manager ? Read<const BYTE*>(manager, 0x3570) : nullptr;
+    const auto* owner = entry ? Read<const BYTE*>(entry, 0x48) : nullptr;
+    return owner && Read<const BYTE*>(owner) == Address(0xeb881c) && Read<float>(owner, 0xe8) > 0
+        ? owner : nullptr;
+}
+
+const BYTE* PlayerDevice(const BYTE* owner)
+{
+    if (!owner)
+        return nullptr;
+    const auto* actions = Read<const BYTE*>(owner, 0x484);
+    const auto* device = actions ? Read<const BYTE*>(actions, 0xd0) : nullptr;
+    return device && Read<const BYTE*>(device) == Address(kGrappleDevice) &&
+           Read<const BYTE*>(device, 0x1f4) == owner ? device : nullptr;
+}
+
+bool FirstGrapple(const BYTE* owner, const void* device)
+{
+    if (!owner || device != PlayerDevice(owner) || !device || Read<const void*>(device, 0x128))
+        return false;
+    using Movement = const unsigned*(__thiscall*)(const void*, unsigned);
+    const auto state = *reinterpret_cast<Movement>(Address(0x7f5240))(owner, 0);
+    return state != Read<unsigned>(Address(0x11970bc)) && state != Read<unsigned>(Address(0x1196e08));
+}
+
+void Publish(Shot shot)
+{
+    AcquireSRWLockExclusive(&shotLock);
+    published = shot;
+    ReleaseSRWLockExclusive(&shotLock);
+}
+
+Sensor ProbeSensor(Contact contact, float fraction)
+{
+    Sensor sensor{};
+    Write(sensor.data(), 0x0c, contact.normal);
+    Write(sensor.data(), 0x18, fraction);
+    Write(sensor.data(), kAimPoint, contact.point);
+    return sensor;
+}
+
+using Cast = bool(__thiscall*)(void*, const Ray*, float, float, RayHit*, void*, int, int, unsigned);
+bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, float limit,
+                          RayHit* centre, void* collector, int mask, int mode, unsigned group)
+{
+    const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
+    const bool hit = cast(world, ray, start, limit, centre, collector, mask, mode, group);
+    if (!frame.probing)
+        return hit;
+
+    Ray candidate{};
+    frame.hasProbe = false;
+    if (centre->fraction < 1.0f || !grapple::Fresh(GetTickCount64(), frame.retainedAt, grapple::kHoldMilliseconds) ||
+        !frame.retainedAt || !grapple::RetentionRay(*ray, frame.retained.point, start, limit, snapCosine, candidate))
+        return hit;
+
+    // Use a separate collector with the stock camera filter for the extra ray.
+    using Init = void*(__thiscall*)(void*, void*, void*, void*);
+    using Filter = void(__thiscall*)(void*, unsigned);
+    alignas(16) BYTE probeCollector[0xa0]{};
+    reinterpret_cast<Init>(Address(0x9acca0))(probeCollector, nullptr, nullptr, nullptr);
+    Write(probeCollector, 0, Address(0xeb4d74));
+    reinterpret_cast<Filter>(Address(0x5ef990))(probeCollector, 1);
+    RayHit probe{};
+    probe.details.fill(~0u);
+    probe.details[0] = probe.details[1] = 0;
+    if (!cast(world, &candidate, start, limit, &probe, probeCollector, mask, mode, group) ||
+        !(probe.fraction >= 0.0f && probe.fraction < 1.0f))
+        return hit;
+
+    const float distance = start + (limit - start) * probe.fraction;
+    const Contact current{candidate.origin + candidate.direction * distance, probe.normal};
+    if (grapple::SameSurface(frame.retained, current))
+    {
+        frame.probe = current;
+        frame.probeFraction = probe.fraction;
+        frame.hasProbe = true;
+    }
+    return hit;
+}
+
+void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
+{
+    using Update = void(__thiscall*)(const BYTE*, const BYTE*);
+    const auto update = reinterpret_cast<Update>(Address(kAimUpdate));
+    if (!owner || owner != LocalPlayer())
+    {
+        update(sensor, owner);
+        return;
+    }
+    if (frame.owner != owner || frame.sensor != sensor)
+        frame = {};
+    frame.owner = owner;
+    frame.sensor = sensor;
+    frame.hasProbe = false;
+    frame.probing = true;
+    update(sensor, owner);
+    frame.probing = false;
+}
+
+unsigned __fastcall ShowGrappleReticle(void* device, void*)
+{
+    using Reticle = unsigned(__thiscall*)(void*);
+    const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
+    reticleRead = false;
+    const unsigned normal = native(device);
+    const auto* owner = LocalPlayer();
+    if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
+        return normal;
+
+    const auto clear = [&] {
+        if (frame.snapped)
+            Log("Released the retained grapple target.");
+        frame.snapped = false;
+        Publish({});
+    };
+    if (!reticleRead || !FirstGrapple(owner, device))
+    {
+        frame.retainedAt = 0;
+        clear();
+        return normal;
+    }
+
+    const auto now = GetTickCount64();
+    const auto* sensor = frame.sensor;
+    const float fraction = Read<float>(sensor, 0x18);
+    const auto centre = Read<Point>(sensor, kAimPoint);
+    if (fraction >= 0 && fraction < 1)
+    {
+        frame.retainedAt = 0;
+        if (normal == 3 && !Read<const void*>(sensor, 0x3c) && !Read<const void*>(sensor, 0x50))
+        {
+            frame.retained = {centre, Read<Point>(sensor, 0x0c)};
+            frame.retainedAt = now;
+        }
+        clear();
+        return normal;
+    }
+
+    if (frame.hasProbe && !Read<const void*>(sensor, 0x3c) && !Read<const void*>(sensor, 0x50) &&
+        grapple::Fresh(now, frame.retainedAt, grapple::kHoldMilliseconds))
+    {
+        const auto probe = ProbeSensor(frame.probe, frame.probeFraction);
+        reticleSensor = probe.data();
+        const unsigned assisted = native(device);
+        reticleSensor = nullptr;
+        if (assisted == 3)
+        {
+            Publish({owner, device, centre, frame.probe, now});
+            if (!frame.snapped)
+                Log("Retained a fixed grapple target.");
+            frame.snapped = true;
+            return assisted;
+        }
+        Write(device, 0x44, normal);
+    }
+    clear();
+    return normal;
+}
+
+void __fastcall StartFire(void* action, void*, const void* reference)
+{
+    using Start = void(__thiscall*)(void*, const void*);
+    const auto native = reinterpret_cast<Start>(nextFireStart);
+    const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
+    const auto* owner = interface ? interface - 0xf0 : nullptr;
+    if (!owner || owner != LocalPlayer())
+    {
+        native(action, reference);
+        return;
+    }
+
+    AcquireSRWLockShared(&shotLock);
+    const auto shot = published;
+    ReleaseSRWLockShared(&shotLock);
+    const auto now = GetTickCount64();
+    bool useTarget = false;
+    if (shot.owner == owner && grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) &&
+        FirstGrapple(owner, shot.device))
+    {
+        const auto* original = Read<const BYTE*>(owner, kCharacterAim);
+        if (original)
+        {
+            const auto delta = Read<Point>(original, kAimPoint) - shot.centre;
+            useTarget = grapple::Dot(delta, delta) <= 0.25f * 0.25f;
+        }
+    }
+    native(action, reference);
+    const unsigned mode = Read<unsigned>(action, 0x38);
+    const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4);
+    AcquireSRWLockExclusive(&shotLock);
+    pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
+    ReleaseSRWLockExclusive(&shotLock);
+}
+
+bool __fastcall UpdateFire(void* action, void*, const void* reference, void* input, float dt)
+{
+    using Update = bool(__thiscall*)(void*, const void*, void*, float);
+    const auto native = reinterpret_cast<Update>(nextFire);
+    const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
+    const auto* owner = interface ? interface - 0xf0 : nullptr;
+    if (!owner || shotOwner == owner)
+        return native(action, reference, input, dt);
+
+    AcquireSRWLockShared(&shotLock);
+    const auto armed = pending;
+    ReleaseSRWLockShared(&shotLock);
+    const auto& shot = armed.target;
+    constexpr ULONGLONG kLaunchWindow = 500;
+    if (armed.action != action || shot.owner != owner || !grapple::Fresh(GetTickCount64(), armed.started, kLaunchWindow) ||
+        owner != LocalPlayer() || Read<BYTE>(action, 0x33) || !FirstGrapple(owner, shot.device))
+        return native(action, reference, input, dt);
+    const auto* original = Read<const BYTE*>(owner, kCharacterAim);
+    if (!original)
+        return native(action, reference, input, dt);
+
+    // The hook fires after its animation cue. Use the target accepted at the trigger press.
+    Sensor privateAim;
+    std::memcpy(privateAim.data(), original, privateAim.size());
+    Write(privateAim.data(), kAimPoint, shot.contact.point);
+    shotOwner = owner;
+    shotDevice = shot.device;
+    shotAim = privateAim.data();
+    shotResolved = false;
+    const bool finished = native(action, reference, input, dt);
+    if (finished || shotResolved)
+    {
+        AcquireSRWLockExclusive(&shotLock);
+        if (pending.action == action && pending.started == armed.started)
+            pending = {};
+        ReleaseSRWLockExclusive(&shotLock);
+    }
+    shotAim = nullptr;
+    shotDevice = nullptr;
+    shotOwner = nullptr;
+    return finished;
+}
+
+const BYTE* __cdecl ReticleAim(const BYTE* entry)
+{
+    const auto* stock = Read<const BYTE*>(entry, 0x184);
+    reticleRead = stock && stock == frame.sensor;
+    return reticleRead && reticleSensor ? reticleSensor : stock;
+}
+
+void __fastcall ResolveGrapple(void* device, void*)
+{
+    using Resolve = void(__thiscall*)(void*);
+    if (device == shotDevice)
+    {
+        // Fixed anchors use the grapple's private launch point without an object target.
+        reinterpret_cast<Resolve>(Address(0x84cbb0))(device);
+        shotResolved = true;
+        Log("Resolved a grapple shot at the retained target.");
+        return;
+    }
+    reinterpret_cast<Resolve>(Address(0x76f1d0))(device);
+}
+
+const BYTE* __cdecl CharacterAim(const BYTE* owner)
+{
+    return shotOwner == owner ? shotAim : Read<const BYTE*>(owner, kCharacterAim);
+}
+
+// The patched MOV instructions preserve registers, flags and the floating-point state.
+#define SAVE_AIM_STATE \
+        __asm pushfd \
+        __asm pushad \
+        __asm mov ebp, esp \
+        __asm sub esp, 528 \
+        __asm and esp, 0xfffffff0 \
+        __asm fxsave [esp] \
+        __asm cld
+#define RESTORE_AIM_STATE(savedOffset) \
+        __asm mov [ebp + savedOffset], eax \
+        __asm fxrstor [esp] \
+        __asm mov esp, ebp \
+        __asm popad \
+        __asm popfd \
+        __asm ret
+#define AIM_THUNK(name, select, savedOffset) \
+    __declspec(naked) void name() \
+    { \
+        SAVE_AIM_STATE \
+        __asm push esi \
+        __asm call select \
+        __asm add esp, 4 \
+        RESTORE_AIM_STATE(savedOffset) \
+    }
+AIM_THUNK(ReticleLoad, ReticleAim, 4)
+AIM_THUNK(ShotLoadEax, CharacterAim, 28)
+AIM_THUNK(ShotLoadEcx, CharacterAim, 24)
+AIM_THUNK(ShotLoadEdx, CharacterAim, 20)
+AIM_THUNK(ShotLoadEsi, CharacterAim, 4)
+#undef AIM_THUNK
+#undef RESTORE_AIM_STATE
+#undef SAVE_AIM_STATE
+
+struct Patch
+{
+    DWORD va;
+    const void* redirect;
+    BYTE opcode;
+    std::array<BYTE, 6> expected;
+    unsigned size;
+    DWORD protection{};
+};
+
+DWORD Relative(const void* from, const void* target)
+{
+    return reinterpret_cast<DWORD>(target) - (reinterpret_cast<DWORD>(from) + 5);
+}
+
+Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
+{
+    Patch patch{va, redirect, 0xe8, {0xe8}, 5};
+    Write(patch.expected.data(), 1, Relative(Address(va), Address(target)));
+    return patch;
+}
+
+bool Install()
+{
+    using Hook = const void*;
+    Patch patches[]{
+        RedirectCall(0x5df8aa, kAimUpdate, reinterpret_cast<Hook>(&ObserveAim)),
+        RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
+        RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
+        RedirectCall(0x75fa53, kGrappleReticle, reinterpret_cast<Hook>(&ShowGrappleReticle)),
+        {0x764d39, reinterpret_cast<Hook>(&ReticleLoad), 0xe8, {0x8b, 0xb6, 0x84, 1, 0, 0}, 6},
+        RedirectCall(0x61d9e3, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
+        RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
+        RedirectCall(0x61e009, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
+        RedirectCall(0x61e197, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
+        {0x61d771, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
+        {0x61d8a4, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
+        {0x61d9e8, reinterpret_cast<Hook>(&ShotLoadEcx), 0xe8, {0x8b, 0x8e, 0x34, 0x0a, 0, 0}, 6},
+        {0x61da12, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
+        {0x61dabb, reinterpret_cast<Hook>(&ShotLoadEdx), 0xe8, {0x8b, 0x96, 0x34, 0x0a, 0, 0}, 6},
+        {0x61e031, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
+        {0x61e19c, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
+        {0x61e1c6, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
+        {kFireStart, reinterpret_cast<Hook>(&StartFire), 0xe9, {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08}, 6},
+        {kFireUpdate, reinterpret_cast<Hook>(&UpdateFire), 0xe9, {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08}, 6},
+    };
+    for (const auto& patch : patches)
+    {
+        if (std::memcmp(Address(patch.va), patch.expected.data(), patch.size) != 0)
+        {
+            char reason[100];
+            std::snprintf(reason, sizeof(reason), "Unexpected native instruction at %08lX.", patch.va);
+            Log(reason);
+            return false;
+        }
+    }
+
+    constexpr unsigned stubSize = 11;
+    auto* stub = static_cast<BYTE*>(VirtualAlloc(nullptr, stubSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!stub)
+        return false;
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        const auto& patch = patches[ARRAYSIZE(patches) - 2 + i];
+        auto* entry = stub + i * stubSize;
+        std::memcpy(entry, patch.expected.data(), patch.size);
+        entry[6] = 0xe9;
+        Write(entry, 7, Relative(entry + 6, Address(patch.va + patch.size)));
+    }
+    DWORD unused{};
+    if (!VirtualProtect(stub, stubSize * 2, PAGE_EXECUTE_READ, &unused))
+    {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), stub, stubSize * 2);
+    nextFireStart = stub;
+    nextFire = stub + stubSize;
+
+    unsigned opened = 0;
+    for (auto& patch : patches)
+    {
+        if (!VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
+            break;
+        ++opened;
+    }
+    const bool ready = opened == ARRAYSIZE(patches);
+    if (ready)
+    {
+        for (const auto& patch : patches)
+        {
+            auto* site = Address(patch.va);
+            site[0] = patch.opcode;
+            Write(site, 1, Relative(site, patch.redirect));
+            if (patch.size == 6)
+                site[5] = 0x90;
+        }
+        FlushInstructionCache(GetCurrentProcess(), image, kImageSize);
+    }
+    while (opened)
+    {
+        const auto& patch = patches[--opened];
+        VirtualProtect(Address(patch.va), patch.size, patch.protection, &unused);
+    }
+    if (!ready)
+        VirtualFree(stub, 0, MEM_RELEASE);
+    return ready;
+}
+}
+
+extern "C" __declspec(dllexport) void __cdecl InitializeASI()
+{
+    if (InterlockedExchange(&initialized, 1))
+        return;
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!length || length >= ARRAYSIZE(path))
+        return;
+    auto* end = std::wcsrchr(path, L'\\');
+    if (!end)
+        return;
+    end[1] = L'\0';
+    if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0)
+        return;
+    wchar_t ini[MAX_PATH];
+    if (swprintf_s(ini, L"%lsJC2GrappleAimAssist.ini", path) < 0 ||
+        GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
+        return;
+    logging = GetPrivateProfileIntW(L"GrappleAimAssist", L"Logging", 0, ini) != 0;
+    if (logging)
+        DeleteFileW(logPath);
+    wchar_t value[32];
+    GetPrivateProfileStringW(L"GrappleAimAssist", L"SnapDegrees", L"1.5", value, ARRAYSIZE(value), ini);
+    const float degrees = std::wcstof(value, nullptr);
+    snapCosine = std::cos((degrees >= 0.25f && degrees <= 5.0f ? degrees : 1.5f) * 0.01745329252f);
+
+    image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    if (!image)
+        return;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(image + dos->e_lfanew);
+    const bool supported = dos->e_magic == IMAGE_DOS_SIGNATURE && nt->Signature == IMAGE_NT_SIGNATURE &&
+                           nt->FileHeader.TimeDateStamp == kTimestamp && nt->OptionalHeader.SizeOfImage == kImageSize;
+    Log(supported && Install() ? "Grapple Aim Assist installed." : "Grapple Aim Assist could not install.");
+}
