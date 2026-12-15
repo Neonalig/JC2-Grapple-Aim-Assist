@@ -2,6 +2,21 @@
 
 namespace
 {
+__declspec(naked) const BYTE* __cdecl InvokeResolverLoad(const BYTE*)
+{
+    __asm {
+        push ebx
+        push esi
+        mov esi, [esp + 12]
+        call ResolverLoad
+        nop
+        mov eax, ebx
+        pop esi
+        pop ebx
+        ret
+    }
+}
+
 void RaiseTestFault()
 {
     __try
@@ -153,6 +168,13 @@ int wmain(int argc, wchar_t** argv)
     }
     if (result != alternateAim || Read<const BYTE*>(entryAddress, 0x184) != stockAim || !reticleRead)
         return 3;
+
+    if (InvokeResolverLoad(entryAddress) != stockAim)
+        return 9;
+    resolverSensor = alternateAim;
+    if (InvokeResolverLoad(entryAddress) != alternateAim || Read<const BYTE*>(entryAddress, 0x184) != stockAim)
+        return 10;
+    resolverSensor = nullptr;
 
     std::array<BYTE, 0x2c> lua{};
     std::array<LuaValue, 8> values{};
