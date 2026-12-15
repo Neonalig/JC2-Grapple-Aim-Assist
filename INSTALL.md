@@ -17,7 +17,7 @@ Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the g
 5. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. If the game closes, save `JC2GrappleAimAssist.log`. The preview records focus changes, exceptions and the game exit stack there.
 6. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
 
-The preview restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
+The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 
 ## Alt-Tab Isolation
 
