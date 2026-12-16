@@ -36,6 +36,22 @@ bool __fastcall NativeTick(void*, void*, const void*, void*, float)
     return false;
 }
 
+bool TestGrappleTrace()
+{
+    GrappleTrace trace;
+    return !trace.Sample(100, 1, 0, 0, 0, 0) &&
+           trace.Sample(200, 1, 0, 0, 0, 1) &&
+           !trace.Sample(215, 1, 0, 0, 0, 1) &&
+           trace.Sample(230, 1, 0, 0, 0, 0) &&
+           trace.Sample(3200, 1, 0, 0, 0, 0) &&
+           trace.Sample(3215, 1, 0, 0, 0, 2) &&
+           trace.Sample(3230, 1, 0, 0x143, 0, 0) &&
+           trace.Sample(3245, 1, 0, 0x143, 0, 1) &&
+           !trace.Sample(3260, 2, 0, 0, 0, 0) &&
+           trace.Sample(3275, 2, 2, 0, 0, 0) &&
+           !trace.Sample(9275, 2, 0, 0, 0, 0);
+}
+
 bool TestAvailability(BYTE* memory)
 {
     const LaunchOrigin free{}, attached{memory, 0}, wall{memory, 1}, hanging{nullptr, 2};
@@ -231,7 +247,7 @@ bool TestPatchRestore()
         resetBeforeRearming = true;
         rearmAfter = 0;
         passed = passed && gameplayHooks && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks;
-        passed = passed && TestAvailability(memory);
+        passed = passed && TestGrappleTrace() && TestAvailability(memory);
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);

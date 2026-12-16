@@ -33,6 +33,8 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 8. Aim past a nearby roof or prop at reachable terrain while falling. Check the icon and hook go to the terrain. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
 9. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
+10. Enable Diagnostic Logging. Close the parachute, tap Grapple at a reachable surface and retry during freefall. Open and close the chute and retry. Check the log for Grapple input lines through the fall. Phase 8 means input was unavailable. Save the log before restarting.
+
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 
 To uninstall, exit the game and remove the ASI and INI.

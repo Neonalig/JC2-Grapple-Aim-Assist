@@ -339,11 +339,17 @@ const BYTE* PlayerDevice(const BYTE* owner)
            Read<const BYTE*>(device, 0x1f4) == owner ? device : nullptr;
 }
 
+unsigned MovementState(const BYTE* owner)
+{
+
+    using Movement = const unsigned*(__thiscall*)(const void*, unsigned);
+    return *reinterpret_cast<Movement>(Address(0x7f5240))(owner, 0);
+}
+
 LaunchOrigin Origin(const BYTE* owner, const void* device)
 {
     // JC2 selects mode 5 before checking for an existing wire in both grip states.
-    using Movement = const unsigned*(__thiscall*)(const void*, unsigned);
-    const auto state = *reinterpret_cast<Movement>(Address(0x7f5240))(owner, 0);
+    const auto state = MovementState(owner);
     const bool gripping = state == Read<unsigned>(Address(0x11970bc)) ||
                           state == Read<unsigned>(Address(0x1196e08));
     return {Read<const void*>(device, 0x128), gripping ? state : 0};
@@ -358,6 +364,7 @@ struct Availability
     bool allowed{};
     ULONGLONG lastGrapple{}, flightUntil{};
     ULONGLONG launchTick{}, wireTick{};
+    unsigned mode{}, active{}, cancelled{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
     // between them without granting permission to assist another shot.
@@ -442,6 +449,12 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     {
         availability.allowed = allowed;
         availability.confirmed = GetTickCount64();
+        if (logging && action)
+        {
+            availability.mode = Read<unsigned>(action, 0x38);
+            availability.active = Read<BYTE>(action, 0x31) != 0;
+            availability.cancelled = Read<BYTE>(action, 0x33) != 0;
+        }
     }
     ReleaseSRWLockExclusive(&shotLock);
     if (local && logging)
@@ -506,6 +519,94 @@ bool InForeground()
     RECT client{};
     return process == GetCurrentProcessId() && !IsIconic(foreground) && GetClientRect(foreground, &client) &&
            client.right > client.left && client.bottom > client.top;
+}
+
+struct GrappleTrace
+{
+    unsigned generation{}, phase{}, movement{}, mode{}, flags{};
+    ULONGLONG until{}, last{};
+
+    bool Sample(ULONGLONG now, unsigned player, unsigned input, unsigned state,
+                unsigned actionMode, unsigned status)
+    {
+        if (generation != player)
+        {
+            *this = {};
+            generation = player;
+        }
+        const bool changed = phase != input || movement != state || mode != actionMode || flags != status;
+        phase = input;
+        movement = state;
+        mode = actionMode;
+        flags = status;
+        if ((status & 1) || input == 2 || input == 3)
+            until = now + 6000;
+        if (now >= until || (!changed && now - last < 1000))
+            return false;
+        last = now;
+        return true;
+    }
+};
+
+unsigned GrapplePhase(const BYTE* owner)
+{
+    const auto* manager = Read<const BYTE*>(Address(kPlayerManager));
+    const auto* entry = manager ? Read<const BYTE*>(manager, 0x3570) : nullptr;
+    const auto* devices = Read<const BYTE*>(Address(0x1196074));
+    if (!entry || Read<const BYTE*>(entry, 0x48) != owner || !devices)
+        return 8;
+    const auto context = Read<unsigned>(devices, 0x164);
+    const auto* controls = Read<const BYTE*>(entry, 0x188);
+    auto* input = controls && context != 2 && context != 3 ? Read<void*>(controls, 4) : nullptr;
+    using Input = const void*(__thiscall*)(void*, unsigned);
+    const auto* state = input ? reinterpret_cast<Input>(Address(0x984140))(input, 0x51) : nullptr;
+    return state ? Read<BYTE>(state, 3) & 7u : 8;
+}
+
+void TraceGrapple(const BYTE* owner, const BYTE* device, bool gameplayHooks)
+{
+    static GrappleTrace trace;
+    if (!InForeground())
+    {
+        trace = {};
+        return;
+    }
+    const unsigned mouse = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    const auto phase = GrapplePhase(owner);
+    const auto now = GetTickCount64();
+    if (!mouse && phase != 2 && phase != 3 && now >= trace.until)
+    {
+        trace = {};
+        return;
+    }
+    AcquireSRWLockShared(&shotLock);
+    const auto sample = availability;
+    const auto generation = playerGeneration.load();
+    ReleaseSRWLockShared(&shotLock);
+    if (sample.owner != owner || sample.device != device)
+        return;
+
+    using InParachute = bool(__thiscall*)(const void*);
+    const unsigned canopy = reinterpret_cast<InParachute>(Address(0x76fc30))(owner);
+    const unsigned flight = Read<const void*>(device, 0x12c) != nullptr;
+    const unsigned wire = Read<const void*>(device, 0x128) != nullptr;
+    const auto movement = MovementState(owner);
+    const unsigned allowed = !sample.confirmed ? 2u : unsigned(sample.allowed);
+    const unsigned flags = mouse | canopy << 1 | flight << 2 | wire << 3 | allowed << 4 |
+                           sample.active << 6 | sample.cancelled << 7 | unsigned(gameplayHooks) << 8;
+    if (!trace.Sample(now, generation, phase, movement, sample.mode, flags))
+        return;
+
+    char message[256];
+    std::snprintf(message, sizeof(message),
+        "Grapple input RMB %u phase %u movement %08X chute %u target %u flight %u wire %u reel %u "
+        "assist %u. Last query %s age %llu ms mode %u active %u cancelled %u.",
+        mouse, phase, movement, canopy, Read<unsigned>(device, 0x44), flight, wire,
+        Read<unsigned>(device, 0x0c), unsigned(gameplayHooks),
+        !sample.confirmed ? "unknown" : sample.allowed ? "allowed" : "denied",
+        sample.confirmed && now >= sample.confirmed ? now - sample.confirmed : 0ULL,
+        sample.mode, sample.active, sample.cancelled);
+    Log(message);
 }
 
 void LogWindowFocus()
@@ -1029,6 +1130,8 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     const bool ready = owner && availability.owner == owner && availability.Ready(GetTickCount64());
     const auto shot = ready ? published : Shot{};
     ReleaseSRWLockShared(&shotLock);
+    if (logging && owner && owner == LocalPlayer() && !ready)
+        Log("Rico started a native grapple without current assist availability.");
     if (!ready || owner != LocalPlayer())
         return native(action, reference);
     const auto now = GetTickCount64();
@@ -1040,6 +1143,13 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     native(action, reference);
     const unsigned mode = Read<unsigned>(action, 0x38);
     const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4 || mode == 5);
+    if (logging && !firstShot)
+    {
+        char message[128];
+        std::snprintf(message, sizeof(message), "Native grapple returned mode %u active %u cancelled %u.",
+                      mode, unsigned(Read<BYTE>(action, 0x31)), unsigned(Read<BYTE>(action, 0x33)));
+        Log(message);
+    }
     const bool useTarget = retained && firstShot && shot.origin.Accepts(mode);
     // The fire action can finish before the first impact creates a wire.
     const auto flight = firstShot && !miss ? jc2::PlayerGrappleRange(owner).FlightTimeout() : 0u;
@@ -1735,6 +1845,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         Log("Waiting for JC2 to allow a grapple for Rico.");
     }
     TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
+    if (logging)
+        TraceGrapple(owner, device, gameplayHooks);
     if (gameplayHooks && clickOnMiss)
         PlayQueuedClick(focus);
     if (!CheckAvailability() || gameplayHooks || GetTickCount64() < rearmAfter || rearmAttempts >= 3)
