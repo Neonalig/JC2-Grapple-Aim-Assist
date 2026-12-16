@@ -24,7 +24,7 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 
 1. Chain at least six grapples, including short taps on nearby buildings. With Asset Composition's Frame Profiler enabled, press F10 before and after the run. Filter by GrappleAimAssist. Check for repeated RemoveHooks and InstallHooks calls after landing.
 2. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
-3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
+3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling, under the parachute, on a wall and hanging beneath a roof. From each grip, fire at a retained ledge and then at a direct target behind it.
 4. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
 5. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
 6. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.

@@ -112,6 +112,16 @@ struct HudTarget
     DWORD focus{};
 };
 
+struct LaunchOrigin
+{
+    const void* wire{};
+    unsigned grip{};
+
+    bool Available() const { return grip || !wire; }
+    bool Accepts(unsigned mode) const { return grip ? mode == 5 : !wire && (mode == 1 || mode == 4); }
+    bool operator==(const LaunchOrigin& other) const { return wire == other.wire && grip == other.grip; }
+};
+
 struct Shot
 {
     const BYTE* owner{};
@@ -121,6 +131,7 @@ struct Shot
     DWORD focus{};
     HudTarget hud{};
     PhysicsAnchor physics{};
+    LaunchOrigin origin{};
 };
 
 struct AimRay
@@ -137,6 +148,7 @@ struct AimFrame
     const BYTE* owner{};
     const BYTE* sensor{};
     Anchor retained{};
+    LaunchOrigin origin{};
     AimRay missedRay{};
     bool probing{};
     bool snapped{};
@@ -327,13 +339,14 @@ const BYTE* PlayerDevice(const BYTE* owner)
            Read<const BYTE*>(device, 0x1f4) == owner ? device : nullptr;
 }
 
-bool FirstGrapple(const BYTE* owner, const void* device)
+LaunchOrigin Origin(const BYTE* owner, const void* device)
 {
-    if (!owner || device != PlayerDevice(owner) || !device || Read<const void*>(device, 0x128))
-        return false;
+    // JC2 selects mode 5 before checking for an existing wire in both grip states.
     using Movement = const unsigned*(__thiscall*)(const void*, unsigned);
     const auto state = *reinterpret_cast<Movement>(Address(0x7f5240))(owner, 0);
-    return state != Read<unsigned>(Address(0x11970bc)) && state != Read<unsigned>(Address(0x1196e08));
+    const bool gripping = state == Read<unsigned>(Address(0x11970bc)) ||
+                          state == Read<unsigned>(Address(0x1196e08));
+    return {Read<const void*>(device, 0x128), gripping ? state : 0};
 }
 
 struct Availability
@@ -778,6 +791,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
         return normal;
 
+    const auto origin = Origin(owner, device);
     const auto clear = [&](const char* reason, bool miss = false) {
         if (frame.snapped && logging)
         {
@@ -786,9 +800,23 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             Log(message);
         }
         frame.snapped = false;
-        Publish(miss && clickOnMiss ? Shot{owner, device, {}, GetTickCount64(), frame.focus} : Shot{});
+        Publish(miss && clickOnMiss ? Shot{owner, device, {}, GetTickCount64(), frame.focus, {}, {}, origin} : Shot{});
     };
-    if (!reticleRead || !ActiveFocus(frame.focus) || !FirstGrapple(owner, device))
+    if (!(origin == frame.origin))
+    {
+        frame.retained = {};
+        frame.origin = origin;
+        clear("grip changed");
+        if (origin.grip && logging)
+        {
+            char message[128];
+            std::snprintf(message, sizeof(message), "Entered %s grip. Wire %p, stock mode %u, aim sensor %s.",
+                          origin.grip == Read<unsigned>(Address(0x1196e08)) ? "hanging" : "wall",
+                          origin.wire, normal, reticleRead ? "read" : "unavailable");
+            Log(message);
+        }
+    }
+    if (!reticleRead || !ActiveFocus(frame.focus) || !origin.Available())
     {
         frame.retained = {};
         clear("first grapple unavailable");
@@ -826,7 +854,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             auto anchor = frame.retained;
             anchor.contact = moving ? transform.Local(contact) : contact;
             const auto hud = ProjectGrappleIcon(contact.point, frame.retained.color, now, frame.focus);
-            Publish({owner, device, anchor, now, frame.focus, hud, physics});
+            Publish({owner, device, anchor, now, frame.focus, hud, physics, origin});
             if (!frame.snapped)
             {
                 const char* margin = frame.speedSquared >= 9.0f ? "fast movement" :
@@ -1005,12 +1033,14 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         return native(action, reference);
     const auto now = GetTickCount64();
     const bool current = shot.owner == owner && ActiveFocus(shot.focus) &&
-                         grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) && FirstGrapple(owner, shot.device);
-    const bool useTarget = current && shot.anchor.mode;
+                         grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) &&
+                         shot.device && shot.device == PlayerDevice(owner) && shot.origin == Origin(owner, shot.device);
+    const bool retained = current && shot.anchor.mode;
     const bool miss = current && clickOnMiss && !shot.anchor.mode && !Read<unsigned>(shot.device, 0x44);
     native(action, reference);
     const unsigned mode = Read<unsigned>(action, 0x38);
-    const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4);
+    const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4 || mode == 5);
+    const bool useTarget = retained && firstShot && shot.origin.Accepts(mode);
     // The fire action can finish before the first impact creates a wire.
     const auto flight = firstShot && !miss ? jc2::PlayerGrappleRange(owner).FlightTimeout() : 0u;
     AcquireSRWLockExclusive(&shotLock);
@@ -1018,13 +1048,14 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
-        availability.launchTick = logging && flight ? now : 0;
+        // A wall launch can still have the previous grip's wire attached.
+        availability.launchTick = logging && flight && mode != 5 ? now : 0;
         availability.wireTick = 0;
     }
-    pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
+    pending = useTarget ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
     const auto* device = PlayerDevice(owner);
-    if (firstShot && miss && device == shot.device && !Read<unsigned>(device, 0x44))
+    if (firstShot && miss && shot.origin.Accepts(mode) && device == shot.device && !Read<unsigned>(device, 0x44))
     {
         // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
         Write(action, 0x33, BYTE{1});
@@ -1075,7 +1106,7 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
         return native(action, reference, input, dt);
     const auto* original = Read<const BYTE*>(owner, kCharacterAim);
     if (!original || owner != LocalPlayer() || !ActiveFocus(shot.focus) || Read<BYTE>(action, 0x33) ||
-        shot.device != PlayerDevice(owner) || Read<const void*>(shot.device, 0x128))
+        shot.device != PlayerDevice(owner) || Read<const void*>(shot.device, 0x128) != shot.origin.wire)
     {
         ClearPending(armed);
         return native(action, reference, input, dt);

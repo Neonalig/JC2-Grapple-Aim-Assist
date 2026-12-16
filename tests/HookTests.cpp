@@ -38,6 +38,12 @@ bool __fastcall NativeTick(void*, void*, const void*, void*, float)
 
 bool TestAvailability(BYTE* memory)
 {
+    const LaunchOrigin free{}, attached{memory, 0}, wall{memory, 1}, hanging{nullptr, 2};
+    if (!free.Accepts(1) || !free.Accepts(4) || free.Accepts(5) || attached.Available() ||
+        !wall.Available() || !wall.Accepts(5) || !hanging.Accepts(5) || wall.Accepts(8) ||
+        wall.Accepts(9) || wall.Accepts(4) || attached.Accepts(1) || wall == hanging || free == hanging)
+        return false;
+
     auto** slot = reinterpret_cast<void**>(Address(kCanFireSlot));
     *slot = memory;
     if (AttachAvailability())
