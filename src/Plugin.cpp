@@ -344,6 +344,7 @@ struct Availability
     DWORD focus{};
     bool allowed{};
     ULONGLONG lastGrapple{}, flightUntil{};
+    ULONGLONG launchTick{}, wireTick{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
     // between them without granting permission to assist another shot.
@@ -376,19 +377,42 @@ std::atomic<CanFire> nextCanFire{};
 
 void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
 {
+    const char* event = nullptr;
+    ULONGLONG elapsed{};
     AcquireSRWLockExclusive(&shotLock);
+    const auto now = GetTickCount64();
     const auto focus = focusEpoch.load();
     if (owner != availability.owner || device != availability.device || focus != availability.focus)
     {
         availability = {owner, device, 0, focus, false};
         ++playerGeneration;
     }
+    if (logging && availability.launchTick && (activeWire || now >= availability.flightUntil))
+    {
+        event = activeWire ? "First wire observed" : "No wire observed before flight timeout";
+        elapsed = now - availability.launchTick;
+        availability.launchTick = 0;
+        availability.wireTick = activeWire ? now : 0;
+    }
+    else if (!activeWire && availability.wireTick)
+    {
+        event = "Wire disappeared";
+        elapsed = now - availability.wireTick;
+        availability.wireTick = 0;
+    }
     if (activeWire && owner && device)
     {
         availability.flightUntil = 0;
-        availability.lastGrapple = GetTickCount64();
+        availability.lastGrapple = now;
     }
     ReleaseSRWLockExclusive(&shotLock);
+    if (event)
+    {
+        char message[128];
+        std::snprintf(message, sizeof(message), "%s after %llu ms. Device target %u.", event, elapsed,
+                      Read<unsigned>(device, 0x44));
+        Log(message);
+    }
 }
 
 bool __fastcall ObserveAvailability(void* action, void*, const void* character)
@@ -583,9 +607,10 @@ bool CapturePhysicsAnchor(const RayHit& hit, Contact contact, PhysicsAnchor& anc
     return true;
 }
 
-bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnchor& physics)
+bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnchor& physics, const char*& reason)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::ProbeRetained");
+    reason = "outside the aim margin or range";
     const auto& miss = frame.missedRay;
     if (!miss.world || !ActiveFocus(frame.focus))
         return false;
@@ -608,22 +633,26 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
     probe.details.fill(~0u);
     probe.details[0] = probe.details[1] = 0;
     const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
+    reason = "probe missed";
     if (!cast(miss.world, &candidate, miss.start, miss.limit, &probe, probeCollector, miss.mask, miss.mode, miss.group) ||
         !(probe.fraction >= 0.0f && probe.fraction < 1.0f))
         return false;
 
     const float distance = miss.start + (miss.limit - miss.start) * probe.fraction;
     const Contact current{candidate.origin + candidate.direction * distance, probe.normal};
-    if (!grapple::SameSurface(expected, current))
+    reason = "surface changed";
+    if (!grapple::SameSurface(expected, current, frame.retained.kind == TargetKind::Objects))
         return false;
     if (frame.retained.kind != TargetKind::Geometry)
     {
         const auto* target = RayTarget(probe);
+        reason = "different object";
         if (!target || !(*target == frame.retained.target.link))
             return false;
-        if (frame.retained.physicsBody && !CapturePhysicsAnchor(probe, current, physics))
-            return false;
     }
+    reason = "physics body unavailable";
+    if (frame.retained.physicsBody && !CapturePhysicsAnchor(probe, current, physics))
+        return false;
     contact = current;
     fraction = probe.fraction;
     return true;
@@ -749,16 +778,20 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
         return normal;
 
-    const auto clear = [&](bool miss = false) {
-        if (frame.snapped)
-            Log("Released the retained grapple target.");
+    const auto clear = [&](const char* reason, bool miss = false) {
+        if (frame.snapped && logging)
+        {
+            char message[144];
+            std::snprintf(message, sizeof(message), "Released the retained grapple target (%s). Stock mode %u.", reason, normal);
+            Log(message);
+        }
         frame.snapped = false;
         Publish(miss && clickOnMiss ? Shot{owner, device, {}, GetTickCount64(), frame.focus} : Shot{});
     };
     if (!reticleRead || !ActiveFocus(frame.focus) || !FirstGrapple(owner, device))
     {
         frame.retained = {};
-        clear();
+        clear("first grapple unavailable");
         return normal;
     }
 
@@ -771,11 +804,12 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const bool retain = frame.retained.mode && frame.missedRay.world &&
         WorldContact(frame.retained, previous) &&
         grapple::PreferRetained(normal, StockTarget(sensor) != nullptr, frame.missedRay.ray.origin,
-                                previous.point, centre);
+                                previous.point, centre, frame.retained.kind == TargetKind::Objects);
     Contact contact{};
     float probeFraction{};
     PhysicsAnchor physics;
-    if (retain && ProbeRetained(now, contact, probeFraction, physics))
+    const char* reason = "stock target or lost contact";
+    if (retain && ProbeRetained(now, contact, probeFraction, physics, reason))
     {
         const LiveTarget live(frame.retained.target);
         const SensorTarget target{frame.retained.target.link, 0, &contact.point};
@@ -784,7 +818,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         if (moving && !live.ReadTransform(transform))
         {
             frame.retained = {};
-            clear();
+            clear("object unavailable");
             return normal;
         }
         const auto probe = ProbeSensor(contact, probeFraction, live.strong.object ? &target : nullptr);
@@ -810,10 +844,11 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             frame.snapped = true;
             return assisted;
         }
+        reason = "JC2 rejected the probe";
         Write(device, 0x44, normal);
     }
     frame.retained = directHit ? CenteredAnchor(sensor, {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
-    clear(normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds));
+    clear(reason, normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds));
     return normal;
 }
 
@@ -987,6 +1022,8 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
+        availability.launchTick = logging && flight ? now : 0;
+        availability.wireTick = 0;
     }
     pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
@@ -1001,9 +1038,13 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     }
     else if (firstShot && logging && device)
     {
-        char message[128];
-        std::snprintf(message, sizeof(message), "First grapple mode %u, %s, device target %u.", mode,
-                      useTarget ? "retained aim" : "stock aim", Read<unsigned>(device, 0x44));
+        const auto range = jc2::PlayerGrappleRange(owner);
+        const auto rico = Read<Point>(owner, 0x18c);
+        char message[200];
+        std::snprintf(message, sizeof(message),
+                      "First grapple mode %u, %s, device target %u. Rico at (%.2f, %.2f, %.2f), range %.2f m.",
+                      mode, useTarget ? "retained aim" : "stock aim", Read<unsigned>(device, 0x44),
+                      rico.x, rico.y, rico.z, range.live ? *range.live : range.base);
         Log(message);
     }
 }
@@ -1788,7 +1829,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
     rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
-    clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 0, ini) != 0;
+    clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0;
     if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         clickOnMiss = false;
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;

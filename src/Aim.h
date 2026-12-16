@@ -123,10 +123,11 @@ inline bool RetentionRay(Ray camera, Point target, float start, float limit, flo
     return true;
 }
 
-inline bool SameSurface(Contact previous, Contact current)
+inline bool SameSurface(Contact previous, Contact current, bool sameObject = false)
 {
     const Point delta = current.point - previous.point;
-    return Dot(delta, delta) <= 0.25f * 0.25f && Dot(previous.normal, current.normal) >= 0.8f;
+    // Adjacent faces of the same prop can have different normals at an edge.
+    return Dot(delta, delta) <= 0.25f * 0.25f && (sameObject || Dot(previous.normal, current.normal) >= 0.8f);
 }
 
 inline unsigned RangeMultiplier(unsigned value)
@@ -134,7 +135,8 @@ inline unsigned RangeMultiplier(unsigned value)
     return value == 2 || value == 3 || value == 5 || value == 10 ? value : 1;
 }
 
-inline bool PreferRetained(unsigned mode, bool selectedObject, Point origin, Point previous, Point centre)
+inline bool PreferRetained(unsigned mode, bool selectedObject, Point origin, Point previous, Point centre,
+                           bool retainedObject = false)
 {
     if (!mode)
         return true;
@@ -143,6 +145,8 @@ inline bool PreferRetained(unsigned mode, bool selectedObject, Point origin, Poi
     // A roof edge can have distant terrain behind it instead of sky.
     const auto near = previous - origin;
     const auto far = centre - origin;
-    return std::sqrt(Dot(far, far)) > std::sqrt(Dot(near, near)) * 1.1f + 1.0f;
+    const float depth = std::sqrt(Dot(near, near));
+    // A destructible can sit directly in front of a wall. The probe must still hit that object.
+    return std::sqrt(Dot(far, far)) > (retainedObject ? depth + 0.25f : depth * 1.1f + 1.0f);
 }
 }

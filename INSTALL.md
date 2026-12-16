@@ -8,7 +8,7 @@ Requires Asset Composition 0.7.8 or later, Just Cause 2 for Steam, Win32 executa
 
 Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
 
-Set `RangeMultiplier` to `1` (default), `2`, `3`, `5` or `10`. Set `ClickOnMiss=1` to play a mechanical click instead of firing an empty first shot. The click uses three effects from JC2's own sound banks. The default is `0`. Use Independent Tether 2.0.20 or later for longer flights if installed.
+Set `RangeMultiplier` to `1` (default), `2`, `3`, `5` or `10`. Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses three effects from JC2's own sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
 
 Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
 
