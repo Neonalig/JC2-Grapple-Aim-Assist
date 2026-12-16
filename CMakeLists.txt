@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(JC2GrappleAimAssist VERSION 0.1.19 LANGUAGES CXX)
+project(JC2GrappleAimAssist VERSION 0.1.20 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Build with MSVC for Win32.")
@@ -32,8 +32,11 @@ if(BUILD_TESTING)
     target_link_libraries(HookTests PRIVATE Comctl32)
     add_test(NAME HookTests COMMAND HookTests)
     if(JC2_AUDIO_TEST_DIR)
+        set(JC2_AUDIO_PROVIDER "${JC2_AUDIO_TEST_DIR}/JC2AssetComposition.asi" CACHE FILEPATH "Audio provider under test")
         add_executable(MissAudioTests tests/MissAudioTests.cpp src/MissAudio.cpp)
+        target_include_directories(MissAudioTests PRIVATE "../Asset Composition/sdk")
         add_test(NAME MissAudioTests COMMAND MissAudioTests
+            "${JC2_AUDIO_PROVIDER}"
             "${JC2_AUDIO_TEST_DIR}/fmodex.dll" "${JC2_AUDIO_TEST_DIR}/archives_win32/pc0.arc")
     endif()
 endif()

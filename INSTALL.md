@@ -1,6 +1,6 @@
 # Install
 
-Requires Asset Composition 0.7.5 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Asset Composition 0.7.8 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.

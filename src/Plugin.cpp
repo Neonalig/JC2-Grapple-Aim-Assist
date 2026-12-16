@@ -1563,10 +1563,10 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     }
     const auto schedule = jc2::WorkerScheduler();
-    if (!schedule || !schedule("GrappleAimAssist::WatchFocus", WatchFocus, 25) ||
+    if (!jc2::GetAudio() || !schedule || !schedule("GrappleAimAssist::WatchFocus", WatchFocus, 25) ||
         !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50))
     {
-        Log("Grapple Aim Assist needs the Asset Composition 0.7.5 worker.");
+        Log("Grapple Aim Assist requires Asset Composition 0.7.8 or later.");
         return;
     }
     Log("Grapple Aim Assist is waiting for the live player controller.");

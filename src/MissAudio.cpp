@@ -1,4 +1,5 @@
 #include "MissAudio.h"
+#include "JC2Audio.h"
 
 #include <Windows.h>
 
@@ -26,53 +27,7 @@ constexpr Layer layers[]{
     {"Klick_04.wav", 0x35df800, 3516, 453504, 4192, 1094, 146, 115, 0.49f},
 };
 
-struct SoundInfo
-{
-    unsigned size = sizeof(SoundInfo);
-    unsigned length{};
-    unsigned options[25]{};
-};
-static_assert(sizeof(SoundInfo) == 108);
-
-struct Api
-{
-    int (WINAPI* create)(void*, const char*, unsigned, SoundInfo*, void**);
-    int (WINAPI* subSound)(void*, int, void**);
-    int (WINAPI* release)(void*);
-    int (WINAPI* play)(void*, int, void*, int, void**);
-    int (WINAPI* clock)(void*, unsigned*, unsigned*);
-    int (WINAPI* format)(void*, int*, int*, int*, int*, int*, int*);
-    int (WINAPI* volume)(void*, float);
-    int (WINAPI* position)(void*, unsigned, unsigned);
-    int (WINAPI* delay)(void*, unsigned, unsigned, unsigned);
-    int (WINAPI* pause)(void*, int);
-    int (WINAPI* stop)(void*);
-
-    bool Ready() const
-    {
-        return create && subSound && release && play && clock && format && volume && position && delay && pause && stop;
-    }
-};
-
-Api Resolve()
-{
-    const auto module = GetModuleHandleW(L"fmodex.dll");
-    if (!module)
-        return {};
-    return {
-        reinterpret_cast<decltype(Api::create)>(GetProcAddress(module, "FMOD_System_CreateSound")),
-        reinterpret_cast<decltype(Api::subSound)>(GetProcAddress(module, "FMOD_Sound_GetSubSound")),
-        reinterpret_cast<decltype(Api::release)>(GetProcAddress(module, "FMOD_Sound_Release")),
-        reinterpret_cast<decltype(Api::play)>(GetProcAddress(module, "FMOD_System_PlaySound")),
-        reinterpret_cast<decltype(Api::clock)>(GetProcAddress(module, "FMOD_System_GetDSPClock")),
-        reinterpret_cast<decltype(Api::format)>(GetProcAddress(module, "FMOD_System_GetSoftwareFormat")),
-        reinterpret_cast<decltype(Api::volume)>(GetProcAddress(module, "FMOD_Channel_SetVolume")),
-        reinterpret_cast<decltype(Api::position)>(GetProcAddress(module, "FMOD_Channel_SetPosition")),
-        reinterpret_cast<decltype(Api::delay)>(GetProcAddress(module, "FMOD_Channel_SetDelay")),
-        reinterpret_cast<decltype(Api::pause)>(GetProcAddress(module, "FMOD_Channel_SetPaused")),
-        reinterpret_cast<decltype(Api::stop)>(GetProcAddress(module, "FMOD_Channel_Stop")),
-    };
-}
+constexpr float missGain = 0.5f;
 
 bool ReadAt(HANDLE file, DWORD offset, void* data, DWORD size)
 {
@@ -81,7 +36,7 @@ bool ReadAt(HANDLE file, DWORD offset, void* data, DWORD size)
            ReadFile(file, data, size, &read, nullptr) && read == size;
 }
 
-bool Load(const Api& api, void* system, HANDLE archive, const Layer& layer, void** sound)
+bool Load(const jc2::AudioV1& api, void* system, HANDLE archive, const Layer& layer, void** sound)
 {
     // Give FMOD a single-entry bank so it doesn't decompress every effect in both banks.
     std::array<char, 128 + 4192> data{};
@@ -95,15 +50,12 @@ bool Load(const Api& api, void* system, HANDLE archive, const Layer& layer, void
         return false;
     const DWORD sizes[]{1, 80, layer.bytes};
     std::memcpy(data.data() + 4, sizes, sizeof(sizes));
-    SoundInfo info;
-    info.length = 128 + layer.bytes;
-    constexpr unsigned memorySoftware2D = 0x800 | 0x40 | 0x08 | 0x01;
-    return api.create(system, data.data(), memorySoftware2D, &info, sound) == 0 && *sound;
+    return api.openMemory(system, data.data(), 128 + layer.bytes, false, sound) == 0 && *sound;
 }
 
 using Voices = std::array<void*, std::size(layers)>;
 
-bool Schedule(const Api& api, void* system, const Voices& sounds, Voices& channels, void (*log)(const char*))
+bool Schedule(const jc2::AudioV1& api, void* system, const Voices& sounds, Voices& channels, void (*log)(const char*))
 {
     const auto failed = [&](int result, const char* operation) {
         if (!result)
@@ -122,9 +74,8 @@ bool Schedule(const Api& api, void* system, const Voices& sounds, Voices& channe
         auto& channel = channels[i];
         void* sample{};
         if (failed(api.subSound(sounds[i], 0, &sample), "subsound") || !sample ||
-            failed(api.play(system, -1, sample, 1, &channel), "play") || !channel ||
-            failed(api.volume(channel, layers[i].gain), "volume") ||
-            failed(api.position(channel, layers[i].skipFrames, pcmFrames), "position"))
+            failed(api.playDry(system, sample, layers[i].gain * missGain, &channel), "dry playback") || !channel ||
+            failed(api.setPosition(channel, layers[i].skipFrames, pcmFrames), "position"))
             return false;
     }
     unsigned hi{}, lo{};
@@ -140,7 +91,7 @@ bool Schedule(const Api& api, void* system, const Voices& sounds, Voices& channe
     {
         const auto& layer = layers[i];
         if ((layer.startMs && delay(channels[i], start, layer.startMs)) ||
-            delay(channels[i], end, layer.startMs + layer.lengthMs) || failed(api.pause(channels[i], 0), "unpause"))
+            delay(channels[i], end, layer.startMs + layer.lengthMs) || failed(api.setPaused(channels[i], 0), "unpause"))
             return false;
     }
     return true;
@@ -151,9 +102,10 @@ bool PlayMiss(void* system, const wchar_t* archive, void (*log)(const char*))
 {
     static void* loadedSystem{};
     static Voices sounds{};
-    const auto api = Resolve();
-    if (!system || !api.Ready())
+    const auto* provider = jc2::GetAudio();
+    if (!system || !provider)
         return false;
+    const auto& api = *provider;
     if (system != loadedSystem)
     {
         const HANDLE file = CreateFileW(archive, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);

@@ -1,4 +1,5 @@
 #include "../src/MissAudio.h"
+#include "JC2Audio.h"
 
 #include <Windows.h>
 #include <cstdio>
@@ -28,11 +29,42 @@ bool CheckMix()
     return true;
 }
 
+bool CheckChannels(HMODULE module, void* system)
+{
+    using Channel = int(WINAPI*)(void*, int, void**);
+    using Reverb = int(WINAPI*)(void*, int*);
+    using Volume = int(WINAPI*)(void*, float*);
+    const auto channel = reinterpret_cast<Channel>(GetProcAddress(module, "FMOD_System_GetChannel"));
+    const auto reverb = reinterpret_cast<Reverb>(GetProcAddress(module, "FMOD_Channel_GetReverbProperties"));
+    const auto volume = reinterpret_cast<Volume>(GetProcAddress(module, "FMOD_Channel_GetVolume"));
+    if (!channel || !reverb || !volume)
+        return false;
+    constexpr float expected[]{0.285f, 0.145f, 0.245f};
+    unsigned found{};
+    for (int i = 0; i < 32; ++i)
+    {
+        void* voice{};
+        int properties[19]{};
+        float gain{};
+        if (channel(system, i, &voice) || !voice)
+            continue;
+        if (reverb(voice, properties) || volume(voice, &gain))
+            continue;
+        std::printf("Layer %d room %d gain %.3f\n", i, properties[2], gain);
+        if (properties[2] != -10000)
+            return false;
+        for (unsigned j = 0; j < 3; ++j)
+            if (std::abs(gain - expected[j]) < 0.001f)
+                found |= 1u << j;
+    }
+    return found == 7;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc != 3)
+    if (argc != 4 || !LoadLibraryW(argv[1]))
         return 1;
-    const auto module = LoadLibraryW(argv[1]);
+    const auto module = LoadLibraryW(argv[2]);
     if (!module)
         return 2;
     using Create = int(WINAPI*)(void**);
@@ -53,7 +85,9 @@ int wmain(int argc, wchar_t** argv)
     bool success = !grapple::PlayMiss(system, L"missing-archive", log);
     for (int i = 0; i < 2; ++i)
     {
-        success = success && grapple::PlayMiss(system, argv[2], log);
+        success = success && grapple::PlayMiss(system, argv[3], log);
+        if (i == 0)
+            success = success && CheckChannels(module, system);
         for (int tick = 0; tick < 28; ++tick)
             if (update(system))
                 success = false;
