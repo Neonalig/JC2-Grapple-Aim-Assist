@@ -5,6 +5,32 @@
 int main()
 {
     using namespace grapple;
+    WallHold hold;
+    int wire{}, other{};
+    if (hold.Ready(&wire, 100) || hold.Ready(&wire, 200) || !hold.Ready(&wire, 280) ||
+        hold.Ready(&wire, 380) || hold.Ready(&other, 400) || hold.Ready(nullptr, 500) ||
+        hold.Ready(&other, 600) || hold.Ready(&other, 1000))
+        return 14;
+    const auto ledge = [](float height, float slope, int block) {
+        int probe = 0;
+        return ClearLedge({}, {0, 0, -1}, [&](Ray ray, float distance, Contact& hit) {
+            ++probe;
+            if (probe == 1)
+                hit = {{0, 0.4f, 0.5f}, {0, 0, -1}};
+            else if (probe == 2)
+            {
+                if (ray.origin.z < 1.0f || ray.direction.y != -1 || ray.origin.y - distance > height)
+                    return false;
+                hit = {{0, height, ray.origin.z}, {0, slope, 0}};
+            }
+            else
+                return probe == block;
+            return true;
+        });
+    };
+    if (!ledge(1.2f, 1, 0) || ledge(2, 1, 0) || ledge(1, 0.5f, 0) || ledge(1, 1, 3) ||
+        ledge(1, 1, 4) || ledge(1, 1, 5))
+        return 15;
     const Ray camera{{0, 0, 0}, {0, 0, 1}};
     constexpr float cosine = 0.999657325f;
     Ray candidate{};

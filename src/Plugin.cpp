@@ -178,6 +178,7 @@ unsigned hookMask = 15;
 std::atomic<bool> fireEnabled{};
 bool logging;
 bool clickOnMiss;
+bool stepOver;
 wchar_t audioArchive[MAX_PATH];
 std::atomic<std::uint64_t> queuedClick{};
 unsigned rangeMultiplier = 1;
@@ -548,7 +549,7 @@ struct GrappleTrace
     }
 };
 
-unsigned GrapplePhase(const BYTE* owner)
+unsigned InputPhase(const BYTE* owner, unsigned action)
 {
     const auto* manager = Read<const BYTE*>(Address(kPlayerManager));
     const auto* entry = manager ? Read<const BYTE*>(manager, 0x3570) : nullptr;
@@ -559,7 +560,7 @@ unsigned GrapplePhase(const BYTE* owner)
     const auto* controls = Read<const BYTE*>(entry, 0x188);
     auto* input = controls && context != 2 && context != 3 ? Read<void*>(controls, 4) : nullptr;
     using Input = const void*(__thiscall*)(void*, unsigned);
-    const auto* state = input ? reinterpret_cast<Input>(Address(0x984140))(input, 0x51) : nullptr;
+    const auto* state = input ? reinterpret_cast<Input>(Address(0x984140))(input, action) : nullptr;
     return state ? Read<BYTE>(state, 3) & 7u : 8;
 }
 
@@ -572,7 +573,7 @@ void TraceGrapple(const BYTE* owner, const BYTE* device, bool gameplayHooks)
         return;
     }
     const unsigned mouse = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-    const auto phase = GrapplePhase(owner);
+    const auto phase = InputPhase(owner, 0x51);
     const auto now = GetTickCount64();
     if (!mouse && phase != 2 && phase != 3 && now >= trace.until)
     {
@@ -672,6 +673,73 @@ Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target =
 }
 
 using Cast = bool(__thiscall*)(void*, const Ray*, float, float, RayHit*, void*, int, int, unsigned);
+
+const unsigned* MovementToken(const char* name)
+{
+    const auto* names = Read<const void*>(Address(0x118fe44));
+    const auto* table = names ? Read<const void*>(names, 0x18) : nullptr;
+    if (!table)
+        return nullptr;
+    using FindName = int(__thiscall*)(const void*, const char*, bool);
+    const int index = reinterpret_cast<FindName>(Address(0x4c5eb0))(table, name, false);
+    const auto* tokens = Read<const unsigned*>(table, 0xc);
+    return index >= 0 && tokens && tokens[index] && tokens[index] != ~0u ? tokens + index : nullptr;
+}
+
+void TryStepOver(const BYTE* owner, const BYTE* device)
+{
+    static grapple::WallHold hold;
+    const auto* wire = Read<const BYTE*>(device, 0x128);
+    const bool wall = wire && !Read<BYTE>(device, 0x28c) && !Read<BYTE>(device, 0x2ad) &&
+                      !Read<const void*>(device, 0x12c) && MovementState(owner) == Read<unsigned>(Address(0x11970bc));
+    const auto down = [owner](unsigned action) {
+        const unsigned phase = InputPhase(owner, action);
+        return phase == 2 || phase == 3;
+    };
+    const bool forward = wall && down(0x1e) && !down(0x1f) && !down(0x51) && !down(0x47);
+    if (!hold.Ready(forward ? wire : nullptr, GetTickCount64()))
+        return;
+    const jc2::HandlerScope handler("GrappleAimAssist::TryStepOver");
+    if (Read<const BYTE*>(wire) != Address(0xeba9c8) || !(Read<float>(wire, 0x10) > 0.0f))
+        return;
+    const auto* anchor = Read<const BYTE*>(wire, 0x24);
+    if (!anchor || Read<const BYTE*>(wire, 0x28) != anchor + 2 * 0x5c ||
+        Read<const void*>(anchor) || Read<const void*>(anchor, 0x24) || Read<const void*>(anchor, 0x58))
+        return;
+    auto* world = Read<void*>(Address(0x118fff4));
+    if (!world)
+        return;
+    const auto cast = [world, owner](Ray ray, float distance, Contact& contact) {
+        using Init = void*(__thiscall*)(void*, void*, void*, void*);
+        alignas(16) BYTE collector[0xa0]{};
+        reinterpret_cast<Init>(Address(0x9acca0))(collector, nullptr, nullptr, nullptr);
+        Write(collector, 0, Address(0xec2e18));
+        RayHit hit{};
+        if (!reinterpret_cast<Cast>(Address(kCastRay))(world, &ray, 0.0f, distance, &hit, collector, 1, 1,
+                                                     Read<unsigned>(owner, 0x30c)) ||
+            !(hit.fraction >= 0 && hit.fraction < 1))
+            return false;
+        contact = {ray.origin + ray.direction * (distance * hit.fraction), hit.normal};
+        return true;
+    };
+    if (!grapple::ClearLedge(Read<Point>(owner, 0x18c), Read<Point>(anchor, 0x30), cast))
+    {
+        Log("Step Over found no clear landing above the wall grip.");
+        return;
+    }
+    // Confirm the event table against the stock wall launch before requesting a jump.
+    const auto* launch = MovementToken("ACT_REELED_FIRE_HOOK");
+    const auto* jump = MovementToken("ACT_REELED_IN_JUMP");
+    if (!launch || *launch != Read<unsigned>(Address(0x1196f64)) || !jump)
+    {
+        Log("Step Over could not verify the native wall jump event.");
+        return;
+    }
+    using Event = bool(__thiscall*)(const void*, const void*, unsigned);
+    const bool accepted = reinterpret_cast<Event>(Address(0x73f7f0))(owner, jump, 0);
+    Log(accepted ? "Step Over started a native wall jump." : "JC2 declined the Step Over wall jump.");
+}
+
 bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, float limit,
                           RayHit* centre, void* collector, int mask, int mode, unsigned group)
 {
@@ -1845,6 +1913,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         Log("Waiting for JC2 to allow a grapple for Rico.");
     }
     TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
+    if (stepOver && gameplayHooks && hookMask == 15)
+        TryStepOver(owner, device);
     if (logging)
         TraceGrapple(owner, device, gameplayHooks);
     if (gameplayHooks && clickOnMiss)
@@ -1969,6 +2039,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
     rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
     clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0;
+    stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 0, ini) != 0;
     if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         clickOnMiss = false;
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;

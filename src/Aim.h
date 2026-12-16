@@ -29,6 +29,48 @@ struct Contact
     Point point, normal;
 };
 
+struct WallHold
+{
+    const void* wire{};
+    std::uint64_t since{};
+    std::uint64_t last{};
+    bool attempted{};
+
+    bool Ready(const void* current, std::uint64_t now)
+    {
+        if (!current || current != wire || now - last > 150)
+            *this = {current, now, now, false};
+        last = now;
+        if (!current || attempted || now - since < 180)
+            return false;
+        attempted = true;
+        return true;
+    }
+};
+
+template<class Cast>
+bool ClearLedge(Point feet, Point normal, Cast cast)
+{
+    const float horizontal = std::hypot(normal.x, normal.z);
+    if (!(horizontal > 0.9f && horizontal < 1.1f && std::abs(normal.y) < 0.25f))
+        return false;
+    const Point forward{-normal.x / horizontal, 0, -normal.z / horizontal};
+    constexpr Point up{0, 1, 0};
+    Contact wall{}, landing{}, obstruction{};
+    if (!cast(Ray{feet + up * 0.4f, forward}, 1.25f, wall) || !(Dot(wall.normal, forward) < -0.9f))
+        return false;
+    const float reach = Dot(wall.point - feet, forward) + 0.65f;
+    const Point high = feet + up * 3.8f;
+    if (!cast(Ray{high + forward * reach, up * -1.0f}, 3.5f, landing))
+        return false;
+    const float rise = landing.point.y - feet.y;
+    if (!(landing.normal.y >= 0.85f && rise >= 0.45f && rise <= 1.75f))
+        return false;
+    return !cast(Ray{feet + up, up}, rise + 1.0f, obstruction) &&
+           !cast(Ray{feet + up * (rise + 0.2f), forward}, reach, obstruction) &&
+           !cast(Ray{feet + up * (rise + 1.9f), forward}, reach, obstruction);
+}
+
 constexpr std::uint64_t kShotMilliseconds = 100;
 
 inline bool Fresh(std::uint64_t now, std::uint64_t then, std::uint64_t window)
