@@ -302,7 +302,10 @@ static_assert(offsetof(SensorTarget, point) == 0x0c);
 void Log(const char* message)
 {
     if (logging)
+    {
+        const jc2::HandlerScope handler("GrappleAimAssist::Log");
         jc2::logging::Write(logPath, message);
+    }
 }
 
 const BYTE* LocalPlayer()
@@ -340,14 +343,14 @@ struct Availability
     ULONGLONG confirmed{};
     DWORD focus{};
     bool allowed{};
-    ULONGLONG lastGrapple{};
+    ULONGLONG lastGrapple{}, flightUntil{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
     // between them without granting permission to assist another shot.
     bool InProgress(ULONGLONG now) const
     {
-        return lastGrapple && focus == focusEpoch.load() &&
-               grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds);
+        return focus == focusEpoch.load() && (now < flightUntil ||
+               (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds)));
     }
 
     bool Ready(ULONGLONG now) const
@@ -372,7 +375,10 @@ void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
         ++playerGeneration;
     }
     if (activeWire && owner && device)
+    {
+        availability.flightUntil = 0;
         availability.lastGrapple = GetTickCount64();
+    }
     ReleaseSRWLockExclusive(&shotLock);
 }
 
@@ -965,9 +971,14 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     native(action, reference);
     const unsigned mode = Read<unsigned>(action, 0x38);
     const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4);
+    // The fire action can finish before the first impact creates a wire.
+    const auto flight = firstShot && !miss ? jc2::PlayerGrappleRange(owner).FlightTimeout() : 0u;
     AcquireSRWLockExclusive(&shotLock);
     if (firstShot && availability.owner == owner)
+    {
         availability.lastGrapple = GetTickCount64();
+        availability.flightUntil = now + flight;
+    }
     pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
     const auto* device = PlayerDevice(owner);
@@ -1230,12 +1241,30 @@ Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
     return patch;
 }
 
-template<size_t Count>
-bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
+struct HookTiming
 {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point previous = Clock::now();
+    double snapshot{}, enumerate{}, pause{}, contexts{}, write{}, resume{};
+    size_t threads{};
+
+    double Lap()
+    {
+        const auto now = Clock::now();
+        const std::chrono::duration<double, std::milli> elapsed = now - previous;
+        previous = now;
+        return elapsed.count();
+    }
+};
+
+template<size_t Count>
+bool WriteGameplayPatches(Patch (&patches)[Count], bool enable, HookTiming& timing)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::WriteGameplayPatches");
     const DWORD process = GetCurrentProcessId();
     const DWORD currentThread = GetCurrentThreadId();
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    timing.snapshot = timing.Lap();
     if (snapshot == INVALID_HANDLE_VALUE)
         return false;
 
@@ -1257,6 +1286,8 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
         } while (ready && Thread32Next(snapshot, &entry));
     }
     CloseHandle(snapshot);
+    timing.threads = threads.size();
+    timing.enumerate = timing.Lap();
 
     // A physics or render worker must never fetch an instruction while its bytes are being restored.
     std::vector<HANDLE> paused;
@@ -1274,6 +1305,7 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
         }
         paused.push_back(thread);
     }
+    timing.pause = timing.Lap();
     for (const auto thread : paused)
     {
         if (!ready)
@@ -1296,6 +1328,7 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
         }
     }
 
+    timing.contexts = timing.Lap();
     if (ready)
     {
         for (const auto& patch : patches)
@@ -1322,10 +1355,12 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
             }
         }
     }
+    timing.write = timing.Lap();
     for (auto thread = paused.rbegin(); thread != paused.rend(); ++thread)
         ResumeThread(*thread);
     for (const auto thread : threads)
         CloseHandle(thread);
+    timing.resume = timing.Lap();
     return ready;
 }
 
@@ -1358,9 +1393,9 @@ auto& GameplayPatches()
     return patches;
 }
 
-bool SetGameplayHooks(bool enable)
+bool SetGameplayHooks(bool enable, HookTiming* sample = nullptr)
 {
-    const jc2::HandlerScope handler("GrappleAimAssist::SetGameplayHooks");
+    const jc2::HandlerScope handler(enable ? "GrappleAimAssist::InstallHooks" : "GrappleAimAssist::RemoveHooks");
     if (!hookMask)
         return true;
     using Hook = const void*;
@@ -1394,7 +1429,10 @@ bool SetGameplayHooks(bool enable)
         if (patch.redirect && !VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
             break;
     }
-    const bool ready = opened == ARRAYSIZE(patches) && WriteGameplayPatches(patches, enable);
+    HookTiming timing;
+    const bool ready = opened == ARRAYSIZE(patches) && WriteGameplayPatches(patches, enable, timing);
+    if (sample)
+        *sample = timing;
     while (opened)
     {
         const auto& patch = patches[--opened];
@@ -1403,10 +1441,12 @@ bool SetGameplayHooks(bool enable)
     }
     if (logging)
     {
-        char message[96];
+        char message[320];
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - started;
-        std::snprintf(message, sizeof(message), "Grapple hook %s %s in %.2f ms.", enable ? "installation" : "removal",
-                      ready ? "completed" : "failed", elapsed.count());
+        std::snprintf(message, sizeof(message), "Grapple hook %s %s in %.2f ms. %zu threads. Stage times in ms: "
+                      "snapshot %.2f, enumerate %.2f, pause %.2f, contexts %.2f, write %.2f, resume %.2f.",
+                      enable ? "installation" : "removal", ready ? "completed" : "failed", elapsed.count(),
+                      timing.threads, timing.snapshot, timing.enumerate, timing.pause, timing.contexts, timing.write, timing.resume);
         Log(message);
     }
     return ready;

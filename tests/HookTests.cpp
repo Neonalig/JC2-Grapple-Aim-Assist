@@ -1,4 +1,5 @@
 #include "../src/Plugin.cpp"
+#include <string>
 
 namespace
 {
@@ -94,6 +95,17 @@ bool TestAvailability(BYTE* memory)
     }
     nextFire = nullptr;
 
+    // Replay a launch at 0 ms, a missing availability result at 469 ms and impact at 625 ms.
+    const auto launch = GetTickCount64() - 469;
+    availability.lastGrapple = launch;
+    availability.flightUntil = launch + jc2::GrappleRange{}.FlightTimeout();
+    if (CheckAvailability() || CanAssist(owner, device) || !gameplayHooks ||
+        !availability.InProgress(launch + 625) || availability.InProgress(availability.flightUntil))
+        return false;
+    TrackPlayer(owner, device, true);
+    if (availability.flightUntil)
+        return false;
+
     // During a reel JC2 alternates between allowing and declining another grapple.
     for (unsigned tick = 0; tick < 120; ++tick)
     {
@@ -138,14 +150,15 @@ bool TestPatchRestore()
     if (worker)
     {
         image = memory;
+        HookTiming timing;
         Patch patches[]{{kPreferredBase + 16, memory + 128, 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6}};
         const auto original = patches[0].expected;
         const auto replacement = Replacement(patches[0]);
         std::memcpy(memory + 16, original.data(), original.size());
-        passed = WriteGameplayPatches(patches, true) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
-                 WriteGameplayPatches(patches, false) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
+        passed = WriteGameplayPatches(patches, true, timing) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
+                 WriteGameplayPatches(patches, false, timing) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
         memory[16] = 0xcc;
-        passed = passed && !WriteGameplayPatches(patches, true) && memory[16] == 0xcc;
+        passed = passed && !WriteGameplayPatches(patches, true, timing) && memory[16] == 0xcc;
         for (const auto& patch : GameplayPatches())
             std::memcpy(Address(patch.va), patch.expected.data(), patch.size);
         constexpr BYTE sensorLoad[]{0x8b, 0x96, 0x34, 0x0a, 0, 0};
@@ -214,8 +227,49 @@ bool TestPatchRestore()
 }
 }
 
-int main()
+int ProfileHooks(unsigned workers)
 {
+    image = static_cast<BYTE*>(VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event || !image)
+        return 1;
+    for (const auto& patch : GameplayPatches())
+        std::memcpy(Address(patch.va), patch.expected.data(), patch.size);
+    std::vector<HANDLE> threads;
+    for (unsigned i = 0; i < workers; ++i)
+    {
+        auto thread = CreateThread(nullptr, 0, WaitForPatchTest, event, 0, nullptr);
+        if (!thread)
+            return 1;
+        threads.push_back(thread);
+    }
+    std::puts("threads,install,total,snapshot,enumerate,pause,contexts,write,resume");
+    for (int i = 0; i < 40; ++i)
+    {
+        HookTiming timing;
+        const bool enable = i % 2 == 0;
+        const auto start = HookTiming::Clock::now();
+        if (!SetGameplayHooks(enable, &timing) || timing.threads < workers)
+            return 2;
+        const std::chrono::duration<double, std::milli> total = HookTiming::Clock::now() - start;
+        std::printf("%zu,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n", timing.threads, enable, total.count(),
+                    timing.snapshot, timing.enumerate, timing.pause, timing.contexts, timing.write, timing.resume);
+    }
+    SetEvent(event);
+    for (const auto thread : threads)
+    {
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+    }
+    CloseHandle(event);
+    VirtualFree(image, 0, MEM_RELEASE);
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 3 && std::strcmp(argv[1], "--profile") == 0)
+        return ProfileHooks(std::stoul(argv[2]));
     std::array<BYTE, 0xb00> owner{};
     std::array<BYTE, 0x200> entry{};
     Sensor stock{}, alternative{};
