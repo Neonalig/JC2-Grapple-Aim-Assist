@@ -120,7 +120,21 @@ bool TestAvailability(BYTE* memory)
     TrackPlayer(owner, device);
     if (CheckAvailability() || !gameplayHooks)
         return false;
-    availability.lastGrapple -= grapple::kShotMilliseconds + 1;
+    // Replay the three gaps between hook removal and the next CanFire approval.
+    for (const auto gap : {250u, 253u, 259u})
+    {
+        TrackPlayer(owner, device, true);
+        ObserveAvailability(nullptr, nullptr, character);
+        availability.lastGrapple -= grapple::kShotMilliseconds + gap;
+        pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64()};
+        if (CheckAvailability() || !gameplayHooks || CanAssist(owner, device) || pending.action ||
+            *Address(0x61d71f) != 0xe8)
+            return false;
+        if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || !gameplayHooks)
+            return false;
+    }
+    ObserveAvailability(nullptr, nullptr, character);
+    availability.lastGrapple = GetTickCount64() - 501;
     if (CheckAvailability() || gameplayHooks || fireEnabled || *Address(0x61d71f) != 0x8b)
         return false;
     TrackPlayer(owner, device);
@@ -132,6 +146,7 @@ bool TestAvailability(BYTE* memory)
     fireEnabled = true;
     TrackPlayer(owner, device, true);
     ObserveAvailability(nullptr, nullptr, character);
+    availability.lastGrapple -= grapple::kShotMilliseconds + 200;
     if (CheckAvailability() || !gameplayHooks)
         return false;
     const jc2::GameplayState leavingHud{4, 2, 0, false, true};

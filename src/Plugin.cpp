@@ -353,6 +353,15 @@ struct Availability
                (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds)));
     }
 
+    // JC2 can keep CanFire false for another 260 ms after the launch or reel stops updating.
+    bool Recovering(ULONGLONG now) const
+    {
+        constexpr ULONGLONG recovery = 400;
+        return focus == focusEpoch.load() && lastGrapple &&
+               (grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds + recovery) ||
+                (flightUntil && grapple::Fresh(now, flightUntil, recovery)));
+    }
+
     bool Ready(ULONGLONG now) const
     {
         return owner && device && allowed && !(focus & 1) && focus == focusEpoch.load() &&
@@ -1535,14 +1544,16 @@ bool CheckAvailability()
     const auto now = GetTickCount64();
     const bool ready = availability.Ready(now);
     const bool inProgress = availability.InProgress(now);
+    const bool recovering = availability.Recovering(now);
+    const bool clearPending = !inProgress && pending.action;
     const bool denied = availability.confirmed && !availability.allowed;
     ReleaseSRWLockShared(&shotLock);
     if (ready)
         return true;
-    if (inProgress)
+    if (inProgress || recovering)
     {
-        if (frame.owner || hudSnagged.load())
-            ResetAim(true);
+        if (frame.owner || hudSnagged.load() || clearPending)
+            ResetAim(inProgress);
         return false;
     }
     if (gameplayHooks && !queuedClick.load() && !resetBeforeRearming)

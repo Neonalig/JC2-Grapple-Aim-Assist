@@ -22,7 +22,7 @@ For isolation, set `HookMask=7` in the Grapple INI to leave the launch path unto
 
 Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
 
-1. Chain several grapples. Check for stutter on launch, impact and reeling. The preview log reports hook timings by stage. With Asset Composition's Frame Profiler enabled, press F10 before and after a short run. Filter the capture by GrappleAimAssist.
+1. Chain at least six grapples, including short taps on nearby buildings. With Asset Composition's Frame Profiler enabled, press F10 before and after the run. Filter by GrappleAimAssist. Check for repeated RemoveHooks and InstallHooks calls after landing.
 2. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
 3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
 4. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
