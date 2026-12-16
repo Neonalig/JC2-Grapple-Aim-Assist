@@ -33,6 +33,8 @@ constexpr DWORD kPlayerAimSlot = 0xe4cd68;
 constexpr DWORD kPlayerAim = 0x5df870;
 constexpr DWORD kCastRay = 0x9a9a50;
 constexpr DWORD kGrappleReticle = 0x764c90;
+constexpr DWORD kCanFire = 0x660720;
+constexpr DWORD kCanFireSlot = 0xec3ae4;
 constexpr DWORD kFireStart = 0x79dcb0;
 constexpr DWORD kFireUpdate = 0x61d6b0;
 constexpr DWORD kPlayerManager = 0x118fb24;
@@ -149,6 +151,7 @@ struct PendingShot
     const void* action{};
     Shot target{};
     ULONGLONG started{};
+    ULONGLONG updated{};
 };
 
 BYTE* image;
@@ -328,6 +331,83 @@ bool FirstGrapple(const BYTE* owner, const void* device)
     using Movement = const unsigned*(__thiscall*)(const void*, unsigned);
     const auto state = *reinterpret_cast<Movement>(Address(0x7f5240))(owner, 0);
     return state != Read<unsigned>(Address(0x11970bc)) && state != Read<unsigned>(Address(0x1196e08));
+}
+
+struct Availability
+{
+    const BYTE* owner{};
+    const BYTE* device{};
+    ULONGLONG confirmed{};
+    DWORD focus{};
+    bool allowed{};
+
+    bool Ready(ULONGLONG now) const
+    {
+        return owner && device && allowed && !(focus & 1) && focus == focusEpoch.load() &&
+               grapple::Fresh(now, confirmed, grapple::kShotMilliseconds);
+    }
+};
+
+Availability availability;
+std::atomic<unsigned> playerGeneration{};
+using CanFire = bool(__thiscall*)(void*, const void*);
+std::atomic<CanFire> nextCanFire{};
+
+void TrackPlayer(const BYTE* owner, const BYTE* device)
+{
+    AcquireSRWLockExclusive(&shotLock);
+    const auto focus = focusEpoch.load();
+    if (owner != availability.owner || device != availability.device || focus != availability.focus)
+    {
+        availability = {owner, device, 0, focus, false};
+        ++playerGeneration;
+    }
+    ReleaseSRWLockExclusive(&shotLock);
+}
+
+bool __fastcall ObserveAvailability(void* action, void*, const void* character)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::ObserveAvailability");
+    const auto native = nextCanFire.load();
+    const auto generation = playerGeneration.load();
+    const bool allowed = native(action, character);
+    // JC2 queries every character on workers. Compare identities without following game pointers.
+    AcquireSRWLockExclusive(&shotLock);
+    const bool local = availability.owner && generation == playerGeneration.load() &&
+                       character == availability.owner + 0xf0;
+    if (local)
+    {
+        availability.allowed = allowed;
+        availability.confirmed = GetTickCount64();
+    }
+    ReleaseSRWLockExclusive(&shotLock);
+    if (local && logging)
+    {
+        const jc2::HandlerScope result(allowed ? "GrappleAimAssist::GrappleAllowed" :
+                                                "GrappleAimAssist::GrappleDenied");
+    }
+    return allowed;
+}
+
+bool AttachAvailability()
+{
+    auto** slot = reinterpret_cast<void**>(Address(kCanFireSlot));
+    auto* current = *slot;
+    if (current == reinterpret_cast<void*>(&ObserveAvailability))
+        return true;
+    if (current != Address(kCanFire) && !jc2::CallbackFrom(current, L"JC2IndependentTether.asi"))
+        return false;
+    nextCanFire.store(reinterpret_cast<CanFire>(current));
+    return jc2::ReplaceCallback(slot, current, reinterpret_cast<void*>(&ObserveAvailability));
+}
+
+bool CanAssist(const BYTE* owner, const void* device)
+{
+    AcquireSRWLockShared(&shotLock);
+    const bool ready = availability.owner == owner && availability.device == device &&
+                       availability.Ready(GetTickCount64());
+    ReleaseSRWLockShared(&shotLock);
+    return ready;
 }
 
 void Publish(const Shot& shot)
@@ -527,7 +607,7 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     const jc2::HandlerScope handler("GrappleAimAssist::ObserveAim");
     using Update = void(__thiscall*)(const BYTE*, const BYTE*);
     const auto update = reinterpret_cast<Update>(Address(kAimUpdate));
-    if (!OnGameplayThread() || !owner || owner != LocalPlayer())
+    if (!OnGameplayThread() || !owner || owner != LocalPlayer() || !CanAssist(owner, PlayerDevice(owner)))
     {
         update(sensor, owner);
         return;
@@ -631,13 +711,13 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const jc2::HandlerScope handler("GrappleAimAssist::ShowGrappleReticle");
     using Reticle = unsigned(__thiscall*)(void*);
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
-    if (rangeMultiplier > 1 && OnGameplayThread() && frame.owner && frame.owner == LocalPlayer() &&
+    if (!OnGameplayThread() || !frame.owner || !CanAssist(frame.owner, device))
+        return native(device);
+    if (rangeMultiplier > 1 && frame.owner == LocalPlayer() &&
         PlayerDevice(frame.owner) == device && ActiveFocus(frame.focus))
         ApplyRange(frame.owner);
     reticleRead = false;
     const unsigned normal = native(device);
-    if (!OnGameplayThread())
-        return normal;
     const auto* owner = LocalPlayer();
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
         return normal;
@@ -794,7 +874,7 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     using PushBoolean = void(__cdecl*)(BYTE*, int);
     const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
     AcquireSRWLockShared(&shotLock);
-    const auto hud = published.hud;
+    const auto hud = availability.Ready(GetTickCount64()) ? published.hud : HudTarget{};
     ReleaseSRWLockShared(&shotLock);
     const auto* sprite = available && hud.visible && ActiveFocus(hud.focus) &&
                          grapple::Fresh(GetTickCount64(), hud.time, grapple::kShotMilliseconds)
@@ -859,15 +939,12 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         return native(action, reference);
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
-    if (!owner || owner != LocalPlayer())
-    {
-        native(action, reference);
-        return;
-    }
-
     AcquireSRWLockShared(&shotLock);
-    const auto shot = published;
+    const bool ready = owner && availability.owner == owner && availability.Ready(GetTickCount64());
+    const auto shot = ready ? published : Shot{};
     ReleaseSRWLockShared(&shotLock);
+    if (!ready || owner != LocalPlayer())
+        return native(action, reference);
     const auto now = GetTickCount64();
     const bool current = shot.owner == owner && ActiveFocus(shot.focus) &&
                          grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) && FirstGrapple(owner, shot.device);
@@ -877,7 +954,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     const unsigned mode = Read<unsigned>(action, 0x38);
     const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4);
     AcquireSRWLockExclusive(&shotLock);
-    pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
+    pending = useTarget && firstShot ? PendingShot{action, shot, now, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
     const auto* device = PlayerDevice(owner);
     if (firstShot && miss && device == shot.device && !Read<unsigned>(device, 0x44))
@@ -917,9 +994,11 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
     if (!owner || shotOwner == owner)
         return native(action, reference, input, dt);
 
-    AcquireSRWLockShared(&shotLock);
+    AcquireSRWLockExclusive(&shotLock);
+    if (pending.action == action && pending.target.owner == owner)
+        pending.updated = GetTickCount64();
     const auto armed = pending;
-    ReleaseSRWLockShared(&shotLock);
+    ReleaseSRWLockExclusive(&shotLock);
     const auto& shot = armed.target;
     if (armed.action != action || shot.owner != owner)
         return native(action, reference, input, dt);
@@ -1337,6 +1416,7 @@ unsigned rearmAttempts;
 
 void SuspendGameplayHooks(bool menu = false)
 {
+    TrackPlayer(nullptr, nullptr);
     fireEnabled.store(false);
     queuedClick.store(0);
     resetBeforeRearming = true;
@@ -1349,7 +1429,7 @@ void SuspendGameplayHooks(bool menu = false)
         if (SetGameplayHooks(false))
         {
             gameplayHooks = false;
-            Log(menu ? "Restored stock grapple instructions outside gameplay." :
+            Log(menu ? "Restored stock grapple instructions while assist is inactive." :
                        "Restored stock grapple instructions before the window transition.");
             return;
         }
@@ -1381,6 +1461,31 @@ bool CheckGameplay(const jc2::GameplayState& state)
     return false;
 }
 
+bool CheckAvailability()
+{
+    const auto now = GetTickCount64();
+    AcquireSRWLockShared(&shotLock);
+    const bool ready = availability.Ready(now);
+    // CanFire turns false while the native action advances to the launch cue.
+    const bool launching = pending.action && pending.target.owner == availability.owner &&
+                           pending.target.device == availability.device &&
+                           pending.target.focus == availability.focus &&
+                           grapple::Fresh(now, pending.updated, grapple::kShotMilliseconds);
+    const bool denied = availability.confirmed && !availability.allowed;
+    ReleaseSRWLockShared(&shotLock);
+    if (ready)
+        return true;
+    if (gameplayHooks && !launching && !queuedClick.load() && !resetBeforeRearming)
+    {
+        Log(denied ? "JC2 declined grapple availability." : "No current grapple availability for Rico.");
+        SuspendGameplayHooks(true);
+        ResetAim();
+        if (!gameplayHooks)
+            rearmAfter = 0;
+    }
+    return false;
+}
+
 bool WindowTransition(UINT message, WPARAM state)
 {
     return (message == WM_ACTIVATEAPP && !state) || (message == WM_ACTIVATE && LOWORD(state) == WA_INACTIVE) ||
@@ -1393,8 +1498,8 @@ LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPA
     // The controller can stop ticking while the PDA owns input.
     if (message == WM_TIMER && gameplayTimer && state == gameplayTimer)
     {
-        if (gameplayHooks)
-            CheckGameplay(jc2::ReadGameplayState(image));
+        if (gameplayHooks && CheckGameplay(jc2::ReadGameplayState(image)))
+            CheckAvailability();
         return 0;
     }
     if (WindowTransition(message, state))
@@ -1425,17 +1530,32 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     {
         if (!InForeground())
             SuspendGameplayHooks();
-        else
-            CheckGameplay(jc2::ReadGameplayState(image));
+        else if (CheckGameplay(jc2::ReadGameplayState(image)))
+        {
+            if (queuedClick.load() && clickOnMiss)
+                PlayQueuedClick(focusEpoch.load());
+            CheckAvailability();
+        }
     }
     next(controller);
 
     const auto* owner = LocalPlayer();
-    if (!owner || Read<const BYTE*>(controller, 0x40) != owner || !PlayerDevice(owner))
+    if (owner && Read<const BYTE*>(controller, 0x40) != owner)
         return;
-
+    const auto* device = PlayerDevice(owner);
     const auto focus = focusEpoch.load();
-    if (!ActiveFocus(focus) || !CheckGameplay(jc2::ReadGameplayState(image)))
+    const auto state = jc2::ReadGameplayState(image);
+    if (!hookMask || !device || !ActiveFocus(focus) || !state.Interactive())
+    {
+        TrackPlayer(nullptr, nullptr);
+        if (gameplayHooks && !resetBeforeRearming)
+        {
+            SuspendGameplayHooks(true);
+            ResetAim();
+        }
+        return;
+    }
+    if (!CheckGameplay(state))
         return;
     if (!gameplayWindow)
     {
@@ -1450,9 +1570,25 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         if (!gameplayTimer)
             Log("Menu state timer unavailable. Using controller updates only.");
     }
-    if (gameplayHooks && OnGameplayThread() && clickOnMiss)
+    if (!OnGameplayThread())
+        return;
+    if (!nextCanFire.load())
+    {
+        if (!AttachAvailability())
+        {
+            nextCanFire.store(nullptr);
+            static bool reported{};
+            if (!reported)
+                Log("Could not observe grapple availability. Keeping stock aim.");
+            reported = true;
+            return;
+        }
+        Log("Waiting for JC2 to allow a grapple for Rico.");
+    }
+    TrackPlayer(owner, device);
+    if (gameplayHooks && clickOnMiss)
         PlayQueuedClick(focus);
-    if (!OnGameplayThread() || gameplayHooks || GetTickCount64() < rearmAfter || rearmAttempts >= 3)
+    if (!CheckAvailability() || gameplayHooks || GetTickCount64() < rearmAfter || rearmAttempts >= 3)
         return;
 
     // The first resumed gameplay update has completed with the original instructions.
@@ -1466,7 +1602,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         gameplayHooks = true;
         fireEnabled.store((hookMask & 8) != 0);
         char message[96];
-        std::snprintf(message, sizeof(message), "Grapple Aim Assist armed on thread %lu, hook mask %u.", thread, hookMask);
+        std::snprintf(message, sizeof(message), "JC2 allowed grapple. Grapple Aim Assist armed on thread %lu, hook mask %u.", thread, hookMask);
         Log(message);
     }
     else

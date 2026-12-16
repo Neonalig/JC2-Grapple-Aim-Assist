@@ -14,7 +14,7 @@ Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2Grapple
 
 ## Black Market Test
 
-Install Asset Composition first. Choose Keep Multiple under Crash Dumps. Load a save, open and close the PDA, place a beacon and open the Black Market twice. Check that aim assist resumes after each menu. The preview log records the HUD transition, restoration of stock grapple instructions and rearming. If JC2 closes, save both logs and the latest dumps before restarting.
+Install Asset Composition first. Choose Keep Multiple under Crash Dumps. Load a save, open and close the PDA, place a beacon and open the Black Market twice. Check that aim assist resumes after each menu. Check the preview log for JC2's grapple availability, restoration of stock grapple instructions and rearming. Test cancelling the beacon, returning from the shop and firing while falling. If JC2 closes, save both logs and the latest dumps before restarting.
 
 For isolation, set `HookMask=7` in the Grapple INI to leave the launch path untouched. Test the same save. Use `HookMask=0` to test only the controller and focus checks. Restore `HookMask=15` for normal play. Partial masks are for testing only.
 

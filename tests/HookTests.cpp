@@ -23,6 +23,60 @@ DWORD WINAPI WaitForPatchTest(LPVOID event)
     return 0;
 }
 
+bool __fastcall AvailabilityResult(void* action, void*, const void* character)
+{
+    if (action == character)
+        TrackPlayer(availability.owner, availability.device + 1);
+    return action != nullptr;
+}
+
+bool TestAvailability(BYTE* memory)
+{
+    auto** slot = reinterpret_cast<void**>(Address(kCanFireSlot));
+    *slot = memory;
+    if (AttachAvailability())
+        return false;
+    *slot = Address(kCanFire);
+    if (!AttachAvailability() || !AttachAvailability() ||
+        *slot != reinterpret_cast<void*>(&ObserveAvailability))
+        return false;
+    nextCanFire.store(reinterpret_cast<CanFire>(&AvailabilityResult));
+    const auto* owner = memory + 0x800;
+    const auto* device = memory + 0x1000;
+    const auto* character = owner + 0xf0;
+    focusEpoch = 2;
+    TrackPlayer(owner, device);
+    if (CheckAvailability() || !ObserveAvailability(memory, nullptr, character + 1) || CheckAvailability())
+        return false;
+    if (!ObserveAvailability(memory, nullptr, character) || !CanAssist(owner, device) ||
+        CanAssist(owner, device + 1) || !CheckAvailability())
+        return false;
+    if (availability.Ready(availability.confirmed + grapple::kShotMilliseconds + 1))
+        return false;
+    focusEpoch = 4;
+    if (CheckAvailability())
+        return false;
+    TrackPlayer(owner, device);
+    ObserveAvailability(memory, nullptr, character);
+    ObserveAvailability(memory + 0x8f0, nullptr, character);
+    if (CheckAvailability() || availability.device != device + 1)
+        return false;
+    TrackPlayer(owner, device);
+    ObserveAvailability(memory, nullptr, character);
+    resetBeforeRearming = false;
+    gameplayHooks = SetGameplayHooks(true);
+    fireEnabled = true;
+    pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64(), GetTickCount64()};
+    if (ObserveAvailability(nullptr, nullptr, character) || CheckAvailability() || !gameplayHooks ||
+        CanAssist(owner, device))
+        return false;
+    ClearPending(pending);
+    if (CheckAvailability() || gameplayHooks || fireEnabled || *Address(0x61d71f) != 0x8b)
+        return false;
+    TrackPlayer(owner, device);
+    return ObserveAvailability(memory, nullptr, character) && CheckAvailability() && !rearmAfter;
+}
+
 bool TestPatchRestore()
 {
     auto* memory = static_cast<BYTE*>(VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -88,6 +142,7 @@ bool TestPatchRestore()
         resetBeforeRearming = true;
         rearmAfter = 0;
         passed = passed && gameplayHooks && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks;
+        passed = passed && TestAvailability(memory);
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);
