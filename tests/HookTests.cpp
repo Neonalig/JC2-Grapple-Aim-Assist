@@ -30,6 +30,11 @@ bool __fastcall AvailabilityResult(void* action, void*, const void* character)
     return action != nullptr;
 }
 
+bool __fastcall NativeTick(void*, void*, const void*, void*, float)
+{
+    return false;
+}
+
 bool TestAvailability(BYTE* memory)
 {
     auto** slot = reinterpret_cast<void**>(Address(kCanFireSlot));
@@ -66,15 +71,60 @@ bool TestAvailability(BYTE* memory)
     resetBeforeRearming = false;
     gameplayHooks = SetGameplayHooks(true);
     fireEnabled = true;
-    pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64(), GetTickCount64()};
+    pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64()};
+    availability.lastGrapple = GetTickCount64();
+    frame.owner = owner;
+    hudSnagged = true;
     if (ObserveAvailability(nullptr, nullptr, character) || CheckAvailability() || !gameplayHooks ||
-        CanAssist(owner, device))
+        CanAssist(owner, device) || !pending.action || frame.owner || hudSnagged)
         return false;
     ClearPending(pending);
+
+    // Fire updates continue after the retained target resolves, including on stock shots.
+    nextFire = reinterpret_cast<void*>(&NativeTick);
+    BYTE action[0x40]{};
+    action[0x31] = 1;
+    const auto* reference = character;
+    for (unsigned tick = 0; tick < 120; ++tick)
+    {
+        availability.lastGrapple = 0;
+        UpdateFire(action, nullptr, &reference, nullptr, 0.016f);
+        if (CheckAvailability() || !gameplayHooks || CanAssist(owner, device))
+            return false;
+    }
+    nextFire = nullptr;
+
+    // During a reel JC2 alternates between allowing and declining another grapple.
+    for (unsigned tick = 0; tick < 120; ++tick)
+    {
+        availability.lastGrapple = 0;
+        TrackPlayer(owner, device, true);
+        const bool allowed = tick % 3 == 0;
+        ObserveAvailability(allowed ? memory : nullptr, nullptr, character);
+        if (CheckAvailability() != allowed || CanAssist(owner, device) != allowed ||
+            !gameplayHooks || *Address(0x61d71f) != 0xe8)
+            return false;
+    }
+    TrackPlayer(owner, device);
+    if (CheckAvailability() || !gameplayHooks)
+        return false;
+    availability.lastGrapple -= grapple::kShotMilliseconds + 1;
     if (CheckAvailability() || gameplayHooks || fireEnabled || *Address(0x61d71f) != 0x8b)
         return false;
     TrackPlayer(owner, device);
-    return ObserveAvailability(memory, nullptr, character) && CheckAvailability() && !rearmAfter;
+    if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || rearmAfter)
+        return false;
+
+    resetBeforeRearming = false;
+    gameplayHooks = SetGameplayHooks(true);
+    fireEnabled = true;
+    TrackPlayer(owner, device, true);
+    ObserveAvailability(nullptr, nullptr, character);
+    if (CheckAvailability() || !gameplayHooks)
+        return false;
+    const jc2::GameplayState leavingHud{4, 2, 0, false, true};
+    return !CheckGameplay(leavingHud) && !gameplayHooks && !fireEnabled &&
+           !availability.lastGrapple && *Address(0x61d71f) == 0x8b;
 }
 
 bool TestPatchRestore()

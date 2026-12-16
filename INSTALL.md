@@ -22,15 +22,16 @@ For isolation, set `HookMask=7` in the Grapple INI to leave the launch path unto
 
 Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
 
-1. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
-2. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
-3. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
-4. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
-5. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.
-6. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
+1. Chain several grapples. Check for stutter on launch, impact and reeling. The preview log reports hook installation and removal times.
+2. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
+3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
+4. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
+5. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
+6. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.
+7. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
 
-7. Test a roof against distant terrain while falling. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
-8. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
+8. Test a roof against distant terrain while falling. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
+9. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 
