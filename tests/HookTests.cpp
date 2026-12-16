@@ -181,6 +181,47 @@ bool TestAvailability(BYTE* memory)
            !availability.lastGrapple && *Address(0x61d71f) == 0x8b;
 }
 
+void __fastcall StockAir(void*, void*, void*, BYTE*, Point* output)
+{
+    *output = {0, 4, -5};
+}
+
+bool TestStepPhysics()
+{
+    for (auto& air : airSlots)
+        Write(Address(air.slot), 0, Address(air.native));
+    Write(Address(airSlots[2].slot), 0, image);
+    if (AttachStepPhysics() || Read<BYTE*>(Address(airSlots[0].slot)) != Address(airSlots[0].native) ||
+        Read<BYTE*>(Address(airSlots[1].slot)) != Address(airSlots[1].native))
+        return false;
+    Write(Address(airSlots[2].slot), 0, Address(airSlots[2].native));
+    if (!AttachStepPhysics() || !AttachStepPhysics())
+        return false;
+    std::array<BYTE, 0xb0> input{};
+    Write(input.data(), 0x88, 1.0f / 60);
+    Point output{};
+    focusEpoch.store(2);
+    step = {image, image + 1, {}, GetTickCount64(), 2};
+    for (auto& air : airSlots)
+    {
+        air.next.store(reinterpret_cast<AirUpdate>(&StockAir));
+        const auto update = Read<AirUpdate>(Address(air.slot));
+        PublishStep({0, 1, 5}, GetTickCount64());
+        update(image, image, input.data(), &output);
+        if (output.z != -5)
+            return false;
+        update(image, image + 1, input.data(), &output);
+        if (output.z != 5 || output.y != 1)
+            return false;
+        PublishStep({0, 1, 5}, GetTickCount64() - 150);
+        update(image, image + 1, input.data(), &output);
+        if (output.z != -5)
+            return false;
+    }
+    StopStep();
+    return true;
+}
+
 bool TestPatchRestore()
 {
     auto* memory = static_cast<BYTE*>(VirtualAlloc(nullptr, kImageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -197,7 +238,7 @@ bool TestPatchRestore()
         const auto original = patches[0].expected;
         const auto replacement = Replacement(patches[0]);
         std::memcpy(memory + 16, original.data(), original.size());
-        passed = WriteGameplayPatches(patches, true, timing) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
+        passed = TestStepPhysics() && WriteGameplayPatches(patches, true, timing) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
                  WriteGameplayPatches(patches, false, timing) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
         memory[16] = 0xcc;
         passed = passed && !WriteGameplayPatches(patches, true, timing) && memory[16] == 0xcc;

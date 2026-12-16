@@ -674,30 +674,144 @@ Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target =
 
 using Cast = bool(__thiscall*)(void*, const Ray*, float, float, RayHit*, void*, int, int, unsigned);
 
-const unsigned* MovementToken(const char* name)
+struct StepSession
 {
-    const auto* names = Read<const void*>(Address(0x118fe44));
-    const auto* table = names ? Read<const void*>(names, 0x18) : nullptr;
-    if (!table)
-        return nullptr;
-    using FindName = int(__thiscall*)(const void*, const char*, bool);
-    const int index = reinterpret_cast<FindName>(Address(0x4c5eb0))(table, name, false);
-    const auto* tokens = Read<const unsigned*>(table, 0xc);
-    return index >= 0 && tokens && tokens[index] && tokens[index] != ~0u ? tokens + index : nullptr;
+    const BYTE* owner{};
+    const void* context{};
+    grapple::StepPath path{};
+    ULONGLONG start{};
+    DWORD focus{};
+};
+
+StepSession step;
+std::atomic<const void*> stepContext{};
+SRWLOCK stepLock = SRWLOCK_INIT;
+Point stepVelocity;
+ULONGLONG stepSample;
+DWORD stepFocus;
+
+void PublishStep(Point velocity, ULONGLONG now)
+{
+    AcquireSRWLockExclusive(&stepLock);
+    stepVelocity = velocity;
+    stepSample = now;
+    stepFocus = step.focus;
+    stepContext.store(step.context);
+    ReleaseSRWLockExclusive(&stepLock);
+}
+
+using AirUpdate = void(__thiscall*)(void*, void*, BYTE*, Point*);
+struct AirSlot
+{
+    DWORD slot, native;
+    std::atomic<AirUpdate> next{};
+};
+
+// The jump, airborne and flying states use the same output layout as Wingsuit.
+AirSlot airSlots[]{{0xf26670, 0x9bfdc0}, {0xf2664c, 0x994c40}, {0xf27174, 0x9970c0}};
+
+template<unsigned Index>
+void __fastcall StepPhysics(void* self, void*, void* context, BYTE* input, Point* output)
+{
+    airSlots[Index].next.load()(self, context, input, output);
+    if (!context || context != stepContext.load() || !output || !input)
+        return;
+    const float dt = Read<float>(input, 0x88);
+    AcquireSRWLockShared(&stepLock);
+    if (context == stepContext.load() && focusEpoch.load() == stepFocus &&
+        dt > 0 && dt <= 0.1f && grapple::Fresh(GetTickCount64(), stepSample, 100))
+        *output = stepVelocity;
+    ReleaseSRWLockShared(&stepLock);
+}
+
+bool AttachStepPhysics()
+{
+    // Chain on first use, after the flight plugins have installed their callbacks.
+    static bool attached;
+    if (attached)
+        return true;
+    void* handlers[]{reinterpret_cast<void*>(&StepPhysics<0>), reinterpret_cast<void*>(&StepPhysics<1>),
+                     reinterpret_cast<void*>(&StepPhysics<2>)};
+    unsigned i = 0;
+    for (; i < ARRAYSIZE(airSlots); ++i)
+    {
+        auto& air = airSlots[i];
+        auto** slot = reinterpret_cast<void**>(Address(air.slot));
+        auto* current = *slot;
+        if (current != Address(air.native) &&
+            !jc2::CallbackFrom(current, L"JC2Wingsuit.asi") &&
+            !jc2::CallbackFrom(current, L"JC2Hoverboard.asi") &&
+            !jc2::CallbackFrom(current, L"JC2ParachuteMomentumFix.asi"))
+            break;
+        air.next.store(reinterpret_cast<AirUpdate>(current));
+        if (!jc2::ReplaceCallback(slot, current, handlers[i]))
+            break;
+    }
+    attached = i == ARRAYSIZE(airSlots);
+    if (!attached)
+    {
+        while (i > 0)
+        {
+            auto& air = airSlots[--i];
+            jc2::ReplaceCallback(reinterpret_cast<void**>(Address(air.slot)), handlers[i],
+                                 reinterpret_cast<void*>(air.next.load()));
+        }
+    }
+    return attached;
+}
+
+void StopStep()
+{
+    stepContext.store(nullptr);
+    step = {};
 }
 
 void TryStepOver(const BYTE* owner, const BYTE* device)
 {
     static grapple::WallHold hold;
     const auto* wire = Read<const BYTE*>(device, 0x128);
-    const bool wall = wire && !Read<BYTE>(device, 0x28c) && !Read<BYTE>(device, 0x2ad) &&
-                      !Read<const void*>(device, 0x12c) && MovementState(owner) == Read<unsigned>(Address(0x11970bc));
+    if (!wire && !step.owner)
+    {
+        hold = {};
+        return;
+    }
+    const auto now = GetTickCount64();
+    const auto state = MovementState(owner);
+    const auto* physics = Read<const BYTE*>(owner, 0x230);
+    const auto* context = physics ? Read<const void*>(physics, 0x84) : nullptr;
+    const Point feet = Read<Point>(owner, 0x18c);
     const auto down = [owner](unsigned action) {
         const unsigned phase = InputPhase(owner, action);
         return phase == 2 || phase == 3;
     };
+    if (step.owner)
+    {
+        Point velocity{};
+        const bool jumping = state && (state == Read<unsigned>(Address(0x1196b10)) ||
+            state == Read<unsigned>(Address(0x119651c)) || state == Read<unsigned>(Address(0x119670c)) ||
+            state == Read<unsigned>(Address(0x11968b0)) || state == Read<unsigned>(Address(0x1197030)) ||
+            (now - step.start < 100 && state == Read<unsigned>(Address(0x11970bc))));
+        if (!wire && jumping && step.owner == owner && step.context == context && step.focus == focusEpoch.load() &&
+            now - step.start < 850 && !down(0x51) && !down(0x47) && !down(0x1f) && step.path.Guide(feet, velocity))
+            PublishStep(velocity, now);
+        else
+        {
+            if (logging)
+            {
+                const auto delta = step.path.landing - feet;
+                char line[150];
+                std::snprintf(line, sizeof(line), "Step Over ended after %llu ms. Movement %08X, remaining %.2f m, rise %.2f m.",
+                              now - step.start, state, grapple::Dot(delta, step.path.forward), delta.y);
+                Log(line);
+            }
+            StopStep();
+        }
+        return;
+    }
+    const bool wall = context && state && !Read<BYTE>(device, 0x28c) && !Read<BYTE>(device, 0x2ad) &&
+                      !Read<const void*>(device, 0x12c) && state == Read<unsigned>(Address(0x11970bc));
     const bool forward = wall && down(0x1e) && !down(0x1f) && !down(0x51) && !down(0x47);
-    if (!hold.Ready(forward ? wire : nullptr, GetTickCount64()))
+    if (!hold.Ready(forward ? wire : nullptr, now))
         return;
     const jc2::HandlerScope handler("GrappleAimAssist::TryStepOver");
     if (Read<const BYTE*>(wire) != Address(0xeba9c8) || !(Read<float>(wire, 0x10) > 0.0f))
@@ -722,22 +836,37 @@ void TryStepOver(const BYTE* owner, const BYTE* device)
         contact = {ray.origin + ray.direction * (distance * hit.fraction), hit.normal};
         return true;
     };
-    if (!grapple::ClearLedge(Read<Point>(owner, 0x18c), Read<Point>(anchor, 0x30), cast))
+    grapple::StepPath path{};
+    Point velocity{};
+    if (!grapple::ClearLedge(feet, Read<Point>(anchor, 0x30), cast, path) || !path.Guide(feet, velocity))
     {
         Log("Step Over found no clear landing above the wall grip.");
         return;
     }
-    // Confirm the event table against the stock wall launch before requesting a jump.
-    const auto* launch = MovementToken("ACT_REELED_FIRE_HOOK");
-    const auto* jump = MovementToken("ACT_REELED_IN_JUMP");
-    if (!launch || *launch != Read<unsigned>(Address(0x1196f64)) || !jump)
+    const auto* jump = Address(0x1196d40);
+    if (!Read<unsigned>(jump) || !AttachStepPhysics())
     {
-        Log("Step Over could not verify the native wall jump event.");
+        Log("Step Over needs the native wall jump and compatible flight callbacks.");
         return;
     }
     using Event = bool(__thiscall*)(const void*, const void*, unsigned);
-    const bool accepted = reinterpret_cast<Event>(Address(0x73f7f0))(owner, jump, 0);
-    Log(accepted ? "Step Over started a native wall jump." : "JC2 declined the Step Over wall jump.");
+    if (!reinterpret_cast<Event>(Address(0x73f7f0))(owner, jump, 0))
+    {
+        Log("JC2 declined the Step Over wall jump.");
+        return;
+    }
+    // CReeledInJumpAction releases the wire separately after ACT_REELED_IN_JUMP.
+    using Release = void(__thiscall*)(const void*);
+    if (PlayerDevice(owner) != device)
+        return;
+    if (Read<const void*>(device, 0x128) == wire)
+    {
+        reinterpret_cast<Release>(Address(0x59aef0))(device);
+        reinterpret_cast<Release>(Address(0x7504b0))(device);
+    }
+    step = {owner, context, path, now, focusEpoch.load()};
+    PublishStep(velocity, now);
+    Log("Step Over released the wall grip and started the roof jump.");
 }
 
 bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, float limit,
@@ -1874,6 +2003,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     const auto state = jc2::ReadGameplayState(image);
     if (!hookMask || !device || !ActiveFocus(focus) || !state.Interactive())
     {
+        StopStep();
         TrackPlayer(nullptr, nullptr);
         if (gameplayHooks && !resetBeforeRearming)
         {
@@ -1913,7 +2043,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         Log("Waiting for JC2 to allow a grapple for Rico.");
     }
     TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
-    if (stepOver && gameplayHooks && hookMask == 15)
+    if (stepOver && hookMask == 15)
         TryStepOver(owner, device);
     if (logging)
         TraceGrapple(owner, device, gameplayHooks);
@@ -2039,7 +2169,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
     rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
     clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0;
-    stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 0, ini) != 0;
+    stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 1, ini) != 0;
     if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         clickOnMiss = false;
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;

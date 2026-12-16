@@ -20,7 +20,7 @@ For isolation, set `HookMask=7` in the Grapple INI to leave the launch path unto
 
 ## Gameplay Checks
 
-Enable Step Over in Vortex or set `StepOver=1`. Grapple just below a flat roof and hold Move Forward. Check for a single wall jump onto the roof. Repeat lower on a tall wall, under an overhang and on a vehicle. Rico should stay attached. Test a second grapple while holding forward. Save the Step Over log lines if the jump misses.
+Step Over is on by default. Set `StepOver=0` for manual wall jumps. Grapple just below a flat roof and hold Move Forward. Rico should release the wire, rise and land on the roof. Repeat lower on a tall wall, under an overhang and on a vehicle. Rico should stay attached. Test a second grapple while holding forward. Pull back or deploy the parachute during a jump to cancel the assist. Save the Step Over log lines if a jump misses.
 
 Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
 

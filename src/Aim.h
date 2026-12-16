@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 
 namespace grapple
 {
@@ -48,8 +49,28 @@ struct WallHold
     }
 };
 
+struct StepPath
+{
+    Point landing{}, forward{};
+
+    bool Guide(Point feet, Point& velocity) const
+    {
+        const auto delta = landing - feet;
+        const auto remaining = Dot(delta, forward);
+        if (!(remaining > 0.08f && remaining < 2.4f && delta.y > -0.7f && delta.y < 2.0f &&
+              std::abs(delta.x * forward.z - delta.z * forward.x) < 0.32f))
+            return false;
+        // Clear the lip before crossing it, then let gravity finish the landing.
+        const float rise = delta.y + 0.30f;
+        const float speed = rise > 0.15f ? 0.0f : std::fmin(5.5f, remaining * 16.0f);
+        velocity = forward * speed;
+        velocity.y = std::fmin(8.0f, rise * 18.0f);
+        return true;
+    }
+};
+
 template<class Cast>
-bool ClearLedge(Point feet, Point normal, Cast cast)
+bool ClearLedge(Point feet, Point normal, Cast cast, StepPath& path)
 {
     const float horizontal = std::hypot(normal.x, normal.z);
     if (!(horizontal > 0.9f && horizontal < 1.1f && std::abs(normal.y) < 0.25f))
@@ -66,9 +87,25 @@ bool ClearLedge(Point feet, Point normal, Cast cast)
     const float rise = landing.point.y - feet.y;
     if (!(landing.normal.y >= 0.85f && rise >= 0.45f && rise <= 1.75f))
         return false;
-    return !cast(Ray{feet + up, up}, rise + 1.0f, obstruction) &&
-           !cast(Ray{feet + up * (rise + 0.2f), forward}, reach, obstruction) &&
-           !cast(Ray{feet + up * (rise + 1.9f), forward}, reach, obstruction);
+    const Point side{forward.z, 0, -forward.x};
+    for (float width : {0.0f, -0.28f, 0.28f})
+    {
+        const Point start = feet + side * width;
+        if (cast(Ray{start + up, up}, rise + 1.3f, obstruction) ||
+            cast(Ray{start + up * (rise + 0.1f), forward}, reach, obstruction) ||
+            cast(Ray{start + up * (rise + 1.1f), forward}, reach, obstruction) ||
+            cast(Ray{start + up * (rise + 2.3f), forward}, reach, obstruction))
+            return false;
+        if (width != 0)
+        {
+            Contact edge{};
+            if (!cast(Ray{landing.point + side * width + up * 0.35f, up * -1.0f}, 0.7f, edge) ||
+                !(edge.normal.y >= 0.85f && std::abs(edge.point.y - landing.point.y) <= 0.12f))
+                return false;
+        }
+    }
+    path = {landing.point, forward};
+    return true;
 }
 
 constexpr std::uint64_t kShotMilliseconds = 100;
