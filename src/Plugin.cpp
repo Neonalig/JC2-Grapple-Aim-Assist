@@ -1,4 +1,6 @@
 #include "Aim.h"
+#include "MissAudio.h"
+#include "JC2Audio.h"
 #include "JC2Grapple.h"
 #include "JC2Workers.h"
 #include "JC2Logging.h"
@@ -6,7 +8,6 @@
 
 #include <Windows.h>
 #include <CommCtrl.h>
-#include <mmsystem.h>
 #include <TlHelp32.h>
 
 #include <array>
@@ -161,6 +162,8 @@ unsigned hookMask = 15;
 std::atomic<bool> fireEnabled{};
 bool logging;
 bool clickOnMiss;
+wchar_t audioArchive[MAX_PATH];
+std::atomic<std::uint64_t> queuedClick{};
 unsigned rangeMultiplier = 1;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
@@ -835,34 +838,15 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     pushBoolean(lua, available);
 }
 
-void PlayClick()
+void PlayQueuedClick(DWORD focus)
 {
-    // Two short, damped impacts in a mono PCM WAV. PlaySound reads this memory asynchronously.
-    static const auto wav = [] {
-        constexpr unsigned samples = 2400;
-        std::array<BYTE, 44 + samples * 2> bytes{};
-        std::memcpy(bytes.data(), "RIFF....WAVEfmt ", 16);
-        Write(bytes.data(), 4, static_cast<DWORD>(bytes.size() - 8));
-        Write(bytes.data(), 16, 16u);
-        Write(bytes.data(), 20, 0x00010001u);
-        Write(bytes.data(), 24, 24000u);
-        Write(bytes.data(), 28, 48000u);
-        Write(bytes.data(), 32, 0x00100002u);
-        std::memcpy(bytes.data() + 36, "data", 4);
-        Write(bytes.data(), 40, samples * 2);
-        unsigned seed = 17;
-        for (unsigned i = 0; i < samples; ++i)
-        {
-            seed = seed * 1664525u + 1013904223u;
-            const double t = static_cast<double>(i % 1200) / 24000;
-            const double noise = static_cast<double>(seed >> 16) / 32768 - 1;
-            const double impact = noise * std::exp(-520 * t) + std::sin((i < 1200 ? 9600 : 5900) * t) * std::exp(-240 * t);
-            Write(bytes.data(), 44 + i * 2, static_cast<short>(impact * (i < 1200 ? 8500 : 4000)));
-        }
-        return bytes;
-    }();
-    if (!PlaySoundA(reinterpret_cast<LPCSTR>(wav.data()), nullptr, SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_NOSTOP))
-        Log("Could not play the missed grapple click.");
+    const auto request = queuedClick.exchange(0);
+    if (!request || static_cast<DWORD>(request >> 32) != focus ||
+        GetTickCount() - static_cast<DWORD>(request) > 150)
+        return;
+    const jc2::HandlerScope handler("GrappleAimAssist::PlayQueuedClick");
+    if (!grapple::PlayMiss(jc2::AudioSystem(image), audioArchive, Log))
+        Log("Could not play the missed grapple effects through JC2.");
 }
 
 void __fastcall StartFire(void* action, void*, const void* reference)
@@ -900,7 +884,8 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
         Write(action, 0x33, BYTE{1});
         Log("Cancelled a first grapple with no target.");
-        PlayClick();
+        // Fire may run on a worker. Only the controller callback touches FMOD.
+        queuedClick.store((std::uint64_t{shot.focus} << 32) | GetTickCount());
     }
     else if (firstShot && logging && device)
     {
@@ -1351,6 +1336,7 @@ unsigned rearmAttempts;
 void SuspendGameplayHooks()
 {
     fireEnabled.store(false);
+    queuedClick.store(0);
     resetBeforeRearming = true;
     rearmAfter = GetTickCount64() + 500;
     rearmAttempts = 0;
@@ -1420,6 +1406,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         gameplayThread.store(thread);
         gameplayWindow = window;
     }
+    if (gameplayHooks && OnGameplayThread() && clickOnMiss)
+        PlayQueuedClick(focus);
     if (!OnGameplayThread() || gameplayHooks || GetTickCount64() < rearmAfter || rearmAttempts >= 3)
         return;
 
@@ -1540,6 +1528,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
     rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
     clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 0, ini) != 0;
+    if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
+        clickOnMiss = false;
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;
     if (logging)
         DeleteFileW(logPath);
