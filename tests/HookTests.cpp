@@ -121,11 +121,10 @@ bool TestAvailability(BYTE* memory)
     if (CheckAvailability() || !gameplayHooks)
         return false;
     // An unavailable grapple must never retain aim during cooldown.
-    for (const auto gap : {250u, 253u, 259u, 500u, 800u, 950u})
+    for (const auto gap : {250u, 253u, 259u, 350u})
     {
         TrackPlayer(owner, device, true);
         ObserveAvailability(nullptr, nullptr, character);
-        availability.lastAllowed = 0;
         availability.lastGrapple -= grapple::kShotMilliseconds + gap;
         pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64()};
         if (CheckAvailability() || !gameplayHooks || CanAssist(owner, device) || pending.action ||
@@ -134,20 +133,22 @@ bool TestAvailability(BYTE* memory)
         if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || !gameplayHooks)
             return false;
     }
-    ObserveAvailability(nullptr, nullptr, character);
-    availability.lastGrapple = GetTickCount64() - 1101;
-    if (CheckAvailability() || CanAssist(owner, device) || !gameplayHooks)
-        return false;
-    availability.lastAllowed = GetTickCount64() - 1001;
-    if (CheckAvailability() || gameplayHooks || fireEnabled || *Address(0x61d71f) != 0x8b)
-        return false;
-    TrackPlayer(owner, device);
-    if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || rearmAfter)
-        return false;
-
-    resetBeforeRearming = false;
-    gameplayHooks = SetGameplayHooks(true);
-    fireEnabled = true;
+    // Two beacon calls, each immediately after a successful availability check.
+    for (const auto elapsed : {501u, 2125u})
+    {
+        availability.lastGrapple = GetTickCount64() - elapsed;
+        if (ObserveAvailability(nullptr, nullptr, character) || CheckAvailability() || gameplayHooks ||
+            fireEnabled || CanAssist(owner, device) || *Address(0x61d71f) != 0x8b)
+            return false;
+        TrackPlayer(owner, device);
+        if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || rearmAfter)
+            return false;
+        resetBeforeRearming = false;
+        gameplayHooks = SetGameplayHooks(true);
+        fireEnabled = true;
+        if (!gameplayHooks)
+            return false;
+    }
     TrackPlayer(owner, device, true);
     ObserveAvailability(nullptr, nullptr, character);
     availability.lastGrapple -= grapple::kShotMilliseconds + 200;

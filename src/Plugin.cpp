@@ -343,7 +343,7 @@ struct Availability
     ULONGLONG confirmed{};
     DWORD focus{};
     bool allowed{};
-    ULONGLONG lastAllowed{}, lastGrapple{}, flightUntil{};
+    ULONGLONG lastGrapple{}, flightUntil{};
     ULONGLONG launchTick{}, wireTick{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
@@ -354,13 +354,12 @@ struct Availability
                (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds)));
     }
 
-    // Avoid reinstalling hooks during short landing and reel cooldowns. Ready still gates every shot.
+    // A beacon can disable grappling before the HUD changes. Only a recent shot needs a grace period.
     bool Recovering(ULONGLONG now) const
     {
-        constexpr ULONGLONG recovery = 1000;
-        return focus == focusEpoch.load() &&
-               ((lastAllowed && grapple::Fresh(now, lastAllowed, recovery)) ||
-                (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds + recovery)) ||
+        constexpr ULONGLONG recovery = 400;
+        return focus == focusEpoch.load() && lastGrapple &&
+               (grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds + recovery) ||
                 (flightUntil && grapple::Fresh(now, flightUntil, recovery)));
     }
 
@@ -430,8 +429,6 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     {
         availability.allowed = allowed;
         availability.confirmed = GetTickCount64();
-        if (allowed)
-            availability.lastAllowed = availability.confirmed;
     }
     ReleaseSRWLockExclusive(&shotLock);
     if (local && logging)
