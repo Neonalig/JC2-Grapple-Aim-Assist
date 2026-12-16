@@ -1,6 +1,6 @@
 # Install
 
-Requires Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Asset Composition 0.7.5 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
@@ -9,6 +9,12 @@ Requires Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loade
 Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
 
 Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
+
+## Black Market Test
+
+Install Asset Composition first. Enable Local Minidump, Keep Multiple and Sample Workers. Load a save, place a beacon and open the Black Market twice. If JC2 closes, save both logs and the latest dumps before restarting.
+
+For isolation, set `HookMask=7` in the Grapple INI to leave the launch path untouched. Test the same save. Use `HookMask=0` to test only the controller and focus checks. Restore `HookMask=15` for normal play. Partial masks are for testing only.
 
 ## Preview Test
 

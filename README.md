@@ -2,6 +2,8 @@
 
 ![Grapple Aim Assist](artwork/cover.png)
 
+Requires Asset Composition 0.7.5 or later.
+
 Keep the grapple icon on geometry, destructibles and vehicles when the crosshair moves past their edges. The hook follows the retained point as a target moves. Gun aim and the main crosshair use the stock aim point.
 
 Aim assist works on foot and in the air for the first grapple shot, including shots at moving targets. It uses JC2's normal grapple range and leaves second-anchor aiming to the game.

@@ -1,5 +1,7 @@
 #include "Aim.h"
-#include "Diagnostics.h"
+#include "JC2Workers.h"
+#include "JC2Logging.h"
+#include "JC2Callbacks.h"
 
 #include <Windows.h>
 #include <CommCtrl.h>
@@ -35,7 +37,8 @@ constexpr DWORD kGrappleDevice = 0xeba968;
 constexpr DWORD kAimPoint = 0x44;
 constexpr DWORD kAimColor = 0xa8;
 constexpr DWORD kCharacterAim = 0xa34;
-constexpr DWORD kExitProcessImport = 0xd930e0;
+constexpr DWORD kFireStartSlot = 0xec3aec;
+constexpr DWORD kFireUpdateSlot = 0xec3af0;
 
 struct RayHit
 {
@@ -152,7 +155,8 @@ std::atomic<PlayerAim> nextPlayerAim{};
 std::atomic<DWORD> focusEpoch{1};
 std::atomic<bool> hudSnagged{};
 std::atomic<DWORD> gameplayThread{};
-LONG bootstrapped;
+unsigned hookMask = 15;
+std::atomic<bool> fireEnabled{};
 bool logging;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
@@ -286,14 +290,8 @@ static_assert(offsetof(SensorTarget, point) == 0x0c);
 
 void Log(const char* message)
 {
-    if (!logging)
-        return;
-    FILE* file{};
-    if (_wfopen_s(&file, logPath, L"a") == 0)
-    {
-        std::fprintf(file, "[%llu] %s\n", GetTickCount64(), message);
-        std::fclose(file);
-    }
+    if (logging)
+        jc2::logging::Write(logPath, message);
 }
 
 const BYTE* LocalPlayer()
@@ -382,35 +380,32 @@ bool ActiveFocus(DWORD focus)
     return !(focus & 1) && focus == focusEpoch.load() && InForeground();
 }
 
-DWORD WINAPI WatchFocus(void*)
+bool WatchFocus()
 {
-    ULONGLONG foregroundSince{};
-    DWORD focus = focusEpoch.load();
-    for (;;)
+    static ULONGLONG foregroundSince{};
+    static DWORD focus = focusEpoch.load();
+    const auto now = GetTickCount64();
+    if (!InForeground())
     {
-        const auto now = GetTickCount64();
-        if (!InForeground())
-        {
-            foregroundSince = 0;
-            if (!(focus & 1))
-            {
-                focusEpoch.store(++focus);
-                Log(hudSnagged.load() ? "Lost focus with a retained grapple target." : "Lost focus with no retained grapple target.");
-            }
-        }
-        else if (!foregroundSince)
-        {
-            foregroundSince = now;
-            if (logging)
-                LogWindowFocus();
-        }
-        else if ((focus & 1) && now - foregroundSince >= 500)
+        foregroundSince = 0;
+        if (!(focus & 1))
         {
             focusEpoch.store(++focus);
-            Log("Game window focus stabilized.");
+            Log(hudSnagged.load() ? "Lost focus with a retained grapple target." : "Lost focus with no retained grapple target.");
         }
-        Sleep(25);
     }
+    else if (!foregroundSince)
+    {
+        foregroundSince = now;
+        if (logging)
+            LogWindowFocus();
+    }
+    else if ((focus & 1) && now - foregroundSince >= 500)
+    {
+        focusEpoch.store(++focus);
+        Log("Game window focus stabilized.");
+    }
+    return true;
 }
 
 Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target = nullptr)
@@ -427,6 +422,7 @@ using Cast = bool(__thiscall*)(void*, const Ray*, float, float, RayHit*, void*, 
 bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, float limit,
                           RayHit* centre, void* collector, int mask, int mode, unsigned group)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::CaptureRay");
     const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
     const bool hit = cast(world, ray, start, limit, centre, collector, mask, mode, group);
     if (!frame.probing)
@@ -474,10 +470,10 @@ bool CapturePhysicsAnchor(const RayHit& hit, Contact contact, PhysicsAnchor& anc
 
 bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnchor& physics)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::ProbeRetained");
     const auto& miss = frame.missedRay;
     if (!miss.world || !ActiveFocus(frame.focus))
         return false;
-    const diagnostics::Stage stage("grapple ray");
     const float cosine = grapple::StockStyleCosine(frame.fov, frame.speedSquared, frame.look.QuickTurn(now),
                                                    generalScale, flickScale);
     Ray candidate{};
@@ -520,6 +516,7 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
 
 void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::ObserveAim");
     using Update = void(__thiscall*)(const BYTE*, const BYTE*);
     const auto update = reinterpret_cast<Update>(Address(kAimUpdate));
     if (!OnGameplayThread() || !owner || owner != LocalPlayer())
@@ -527,7 +524,6 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
         update(sensor, owner);
         return;
     }
-    const diagnostics::Stage stage("gameplay aim update");
     const auto now = GetTickCount64();
     const auto focus = focusEpoch.load();
     if (focus != frame.focus || !grapple::Fresh(now, frame.updatedAt, 250) || !ActiveFocus(focus))
@@ -607,7 +603,7 @@ HudTarget ProjectGrappleIcon(Point point, unsigned color, ULONGLONG now, DWORD f
 
 unsigned __fastcall ShowGrappleReticle(void* device, void*)
 {
-    const diagnostics::Stage stage("grapple target validation");
+    const jc2::HandlerScope handler("GrappleAimAssist::ShowGrappleReticle");
     using Reticle = unsigned(__thiscall*)(void*);
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
     reticleRead = false;
@@ -768,7 +764,7 @@ int __cdecl SetGrappleSprite(BYTE* lua)
 
 void __cdecl PositionGrappleSprite(BYTE* lua, int available)
 {
-    const diagnostics::Stage stage("grapple HUD update");
+    const jc2::HandlerScope handler("GrappleAimAssist::PositionGrappleSprite");
     using PushBoolean = void(__cdecl*)(BYTE*, int);
     const auto pushBoolean = reinterpret_cast<PushBoolean>(Address(0xa9fb10));
     AcquireSRWLockShared(&shotLock);
@@ -819,8 +815,11 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
 
 void __fastcall StartFire(void* action, void*, const void* reference)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::StartFire");
     using Start = void(__thiscall*)(void*, const void*);
     const auto native = reinterpret_cast<Start>(nextFireStart);
+    if (!fireEnabled.load())
+        return native(action, reference);
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
     if (!owner || owner != LocalPlayer())
@@ -853,8 +852,11 @@ void ClearPending(const PendingShot& armed)
 
 bool __fastcall UpdateFire(void* action, void*, const void* reference, void* input, float dt)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::UpdateFire");
     using Update = bool(__thiscall*)(void*, const void*, void*, float);
     const auto native = reinterpret_cast<Update>(nextFire);
+    if (!fireEnabled.load())
+        return native(action, reference, input, dt);
     const auto* interface = reference ? Read<const BYTE*>(reference) : nullptr;
     const auto* owner = interface ? interface - 0xf0 : nullptr;
     if (!owner || shotOwner == owner)
@@ -908,6 +910,7 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
 
 const BYTE* __cdecl ReticleAim(const BYTE* entry)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::ReticleAim");
     const auto* stock = Read<const BYTE*>(entry, 0x184);
     reticleRead = stock && stock == frame.sensor;
     return reticleRead && reticleSensor ? reticleSensor : stock;
@@ -937,6 +940,7 @@ bool AttachPhysicsBody(void* device, const PhysicsAnchor& anchor)
 
 void __fastcall ResolveGrapple(void* device, void*)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::ResolveGrapple");
     using Resolve = void(__thiscall*)(void*);
     const auto resolve = reinterpret_cast<Resolve>(Address(0x76f1d0));
     if (device != shotDevice || !shotTarget)
@@ -945,7 +949,6 @@ void __fastcall ResolveGrapple(void* device, void*)
         return;
     }
 
-    const diagnostics::Stage stage("grapple launch");
     if (shotResolved)
         return;
     const auto& anchor = shotTarget->anchor;
@@ -981,11 +984,13 @@ void __fastcall ResolveGrapple(void* device, void*)
 
 const BYTE* __cdecl ResolverAim(const BYTE* entry)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::ResolverAim");
     return resolverSensor ? resolverSensor : Read<const BYTE*>(entry, 0x184);
 }
 
 const BYTE* __cdecl CharacterAim(const BYTE* owner)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::CharacterAim");
     return shotOwner == owner ? shotAim : Read<const BYTE*>(owner, kCharacterAim);
 }
 
@@ -1150,8 +1155,11 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
 
 bool SetGameplayHooks(bool enable)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::SetGameplayHooks");
+    if (!hookMask)
+        return true;
     using Hook = const void*;
-    static Patch patches[]{
+    Patch patches[]{
         RedirectCall(0x5df8aa, kAimUpdate, reinterpret_cast<Hook>(&ObserveAim)),
         RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
@@ -1172,13 +1180,17 @@ bool SetGameplayHooks(bool enable)
         {0x61e031, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e19c, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e1c6, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
-        {kFireStart, reinterpret_cast<Hook>(&StartFire), 0xe9, {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08}, 6},
-        {kFireUpdate, reinterpret_cast<Hook>(&UpdateFire), 0xe9, {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08}, 6},
     };
-    for (const auto& patch : patches)
+    for (auto& patch : patches)
     {
-        if (!patch.redirect)
+        const unsigned group = patch.redirect == reinterpret_cast<Hook>(&ObserveAim) || patch.redirect == reinterpret_cast<Hook>(&CaptureRay) ? 1 :
+                               patch.redirect == reinterpret_cast<Hook>(&ShowGrappleReticle) || patch.redirect == reinterpret_cast<Hook>(&ReticleLoad) ? 2 :
+                               patch.redirect == reinterpret_cast<Hook>(&PositionGrappleSprite) ? 4 : 8;
+        if (!(hookMask & group))
+        {
+            patch.redirect = nullptr;
             continue;
+        }
         const auto before = enable ? patch.expected : Replacement(patch);
         if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
         {
@@ -1190,30 +1202,6 @@ bool SetGameplayHooks(bool enable)
     }
 
     DWORD unused{};
-    if (enable && !nextFireStart)
-    {
-        constexpr unsigned stubSize = 11;
-        auto* stub = static_cast<BYTE*>(VirtualAlloc(nullptr, stubSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (!stub)
-            return false;
-        for (unsigned i = 0; i < 2; ++i)
-        {
-            const auto& patch = patches[ARRAYSIZE(patches) - 2 + i];
-            auto* entry = stub + i * stubSize;
-            std::memcpy(entry, patch.expected.data(), patch.size);
-            entry[6] = 0xe9;
-            Write(entry, 7, Relative(entry + 6, Address(patch.va + patch.size)));
-        }
-        if (!VirtualProtect(stub, stubSize * 2, PAGE_EXECUTE_READ, &unused))
-        {
-            VirtualFree(stub, 0, MEM_RELEASE);
-            return false;
-        }
-        FlushInstructionCache(GetCurrentProcess(), stub, stubSize * 2);
-        nextFireStart = stub;
-        nextFire = stub + stubSize;
-    }
-
     unsigned opened = 0;
     for (; opened < ARRAYSIZE(patches); ++opened)
     {
@@ -1231,16 +1219,27 @@ bool SetGameplayHooks(bool enable)
     return ready;
 }
 
-bool SwapPlayerAim(void* expected, void* replacement)
+bool AttachFireCallbacks()
 {
-    auto* slot = reinterpret_cast<void* volatile*>(Address(kPlayerAimSlot));
-    DWORD previous{};
-    if (!VirtualProtect(Address(kPlayerAimSlot), sizeof(*slot), PAGE_READWRITE, &previous))
+    if (nextFire)
+        return true;
+    auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
+    auto** update = reinterpret_cast<void**>(Address(kFireUpdateSlot));
+    auto* const first = *start;
+    auto* const tick = *update;
+    if ((first != Address(kFireStart) && !jc2::CallbackFrom(first, L"JC2IndependentTether.asi")) ||
+        (tick != Address(kFireUpdate) && !jc2::CallbackFrom(tick, L"JC2IndependentTether.asi")))
         return false;
-    const bool changed = InterlockedCompareExchangePointer(slot, replacement, expected) == expected;
-    DWORD unused{};
-    VirtualProtect(Address(kPlayerAimSlot), sizeof(*slot), previous, &unused);
-    return changed;
+    nextFireStart = first;
+    nextFire = tick;
+    if (jc2::ReplaceCallback(start, first, reinterpret_cast<void*>(&StartFire)))
+    {
+        if (jc2::ReplaceCallback(update, tick, reinterpret_cast<void*>(&UpdateFire)))
+            return true;
+        jc2::ReplaceCallback(start, reinterpret_cast<void*>(&StartFire), first);
+    }
+    nextFire = nullptr;
+    return false;
 }
 
 HWND gameplayWindow;
@@ -1251,6 +1250,7 @@ unsigned rearmAttempts;
 
 void SuspendGameplayHooks()
 {
+    fireEnabled.store(false);
     resetBeforeRearming = true;
     rearmAfter = GetTickCount64() + 500;
     rearmAttempts = 0;
@@ -1277,6 +1277,7 @@ bool WindowTransition(UINT message, WPARAM state)
 
 LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPARAM data, UINT_PTR id, DWORD_PTR)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::GameplayWindowProc");
     if (WindowTransition(message, state))
         SuspendGameplayHooks();
     if (message == WM_NCDESTROY)
@@ -1289,6 +1290,7 @@ LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPA
 
 void __fastcall AfterPlayerAim(void* controller, void*)
 {
+    const jc2::HandlerScope handler("GrappleAimAssist::AfterPlayerAim");
     const auto next = nextPlayerAim.load();
     const DWORD thread = GetCurrentThreadId();
     const DWORD attachedThread = gameplayThread.load();
@@ -1304,8 +1306,6 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     const auto* owner = LocalPlayer();
     if (!owner || Read<const BYTE*>(controller, 0x40) != owner || !PlayerDevice(owner))
         return;
-    if (InterlockedCompareExchange(&bootstrapped, 1, 0) == 0 && logging)
-        diagnostics::Start(reinterpret_cast<void* volatile*>(Address(kExitProcessImport)), logPath);
 
     const auto focus = focusEpoch.load();
     if (!ActiveFocus(focus))
@@ -1329,11 +1329,12 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         ResetAim();
         resetBeforeRearming = false;
     }
-    if (SetGameplayHooks(true))
+    if ((!(hookMask & 8) || AttachFireCallbacks()) && SetGameplayHooks(true))
     {
         gameplayHooks = true;
+        fireEnabled.store((hookMask & 8) != 0);
         char message[96];
-        std::snprintf(message, sizeof(message), "Grapple Aim Assist armed on window and gameplay thread %lu.", thread);
+        std::snprintf(message, sizeof(message), "Grapple Aim Assist armed on thread %lu, hook mask %u.", thread, hookMask);
         Log(message);
     }
     else
@@ -1385,39 +1386,36 @@ const BYTE* ReadyPlayer()
     }
 }
 
-DWORD WINAPI WaitForPlayer(void*)
+bool WaitForPlayer()
 {
-    const BYTE* previousOwner{};
-    void* previousAim{};
-    ULONGLONG liveSince{};
-    for (;;)
+    static const BYTE* previousOwner{};
+    static void* previousAim{};
+    static ULONGLONG liveSince{};
+    const auto* owner = ReadyPlayer();
+    auto* aim = Read<void*>(Address(kPlayerAimSlot));
+    if (owner && owner == previousOwner && aim && aim == previousAim)
     {
-        const auto* owner = ReadyPlayer();
-        auto* aim = Read<void*>(Address(kPlayerAimSlot));
-        if (owner && owner == previousOwner && aim && aim == previousAim)
+        if (SupportedAim(aim))
         {
-            if (SupportedAim(aim))
-            {
-                nextPlayerAim.store(reinterpret_cast<PlayerAim>(aim));
-                if (SwapPlayerAim(aim, reinterpret_cast<void*>(&AfterPlayerAim)))
-                    return 0;
-            }
-            if (!liveSince)
-                liveSince = GetTickCount64();
-            if (GetTickCount64() - liveSince > 5000)
-            {
-                Log("Grapple Aim Assist could not join the live player aim callback.");
-                return 0;
-            }
+            nextPlayerAim.store(reinterpret_cast<PlayerAim>(aim));
+            if (jc2::ReplaceCallback(reinterpret_cast<void**>(Address(kPlayerAimSlot)), aim, reinterpret_cast<void*>(&AfterPlayerAim)))
+                return false;
         }
-        else
+        if (!liveSince)
+            liveSince = GetTickCount64();
+        if (GetTickCount64() - liveSince > 5000)
         {
-            liveSince = 0;
+            Log("Grapple Aim Assist could not join the live player aim callback.");
+            return false;
         }
-        previousOwner = owner;
-        previousAim = aim;
-        Sleep(50);
     }
+    else
+    {
+        liveSince = 0;
+    }
+    previousOwner = owner;
+    previousAim = aim;
+    return true;
 }
 }
 
@@ -1439,7 +1437,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     if (swprintf_s(ini, L"%lsJC2GrappleAimAssist.ini", path) < 0 ||
         GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
         return;
-    logging = GetPrivateProfileIntW(L"GrappleAimAssist", L"Logging", 0, ini) != 0;
+    logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
+    hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;
     if (logging)
         DeleteFileW(logPath);
     wchar_t value[32];
@@ -1471,21 +1470,12 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         Log("Grapple Aim Assist does not support this game executable.");
         return;
     }
-    const auto focusWatcher = CreateThread(nullptr, 0, &WatchFocus, nullptr, 0, nullptr);
-    if (!focusWatcher)
+    const auto schedule = jc2::WorkerScheduler();
+    if (!schedule || !schedule("GrappleAimAssist::WatchFocus", WatchFocus, 25) ||
+        !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50))
     {
-        Log("Grapple Aim Assist could not start its window focus watcher.");
+        Log("Grapple Aim Assist needs the Asset Composition 0.7.5 worker.");
         return;
     }
-    CloseHandle(focusWatcher);
-    const auto watcher = CreateThread(nullptr, 0, &WaitForPlayer, nullptr, 0, nullptr);
-    if (watcher)
-    {
-        CloseHandle(watcher);
-        Log("Grapple Aim Assist is waiting for the live player controller.");
-    }
-    else
-    {
-        Log("Grapple Aim Assist could not start its player watcher.");
-    }
+    Log("Grapple Aim Assist is waiting for the live player controller.");
 }

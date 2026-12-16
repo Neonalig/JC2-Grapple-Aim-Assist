@@ -17,60 +17,6 @@ __declspec(naked) const BYTE* __cdecl InvokeResolverLoad(const BYTE*)
     }
 }
 
-void RaiseTestFault()
-{
-    __try
-    {
-        const ULONG_PTR details[]{0, 0x1234};
-        RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, ARRAYSIZE(details), details);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-    }
-}
-
-bool TestNativeExit(const wchar_t* mode, DWORD expected)
-{
-    wchar_t directory[MAX_PATH], log[MAX_PATH], executable[MAX_PATH];
-    if (!GetTempPathW(ARRAYSIZE(directory), directory) || !GetTempFileNameW(directory, L"jca", 0, log))
-        return false;
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child{};
-    wchar_t command[MAX_PATH * 2 + 40];
-    bool passed = false;
-    if (GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) &&
-        swprintf_s(command, L"\"%ls\" %ls \"%ls\"", executable, mode, log) > 0 &&
-        CreateProcessW(executable, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child))
-    {
-        DWORD code{};
-        if (WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
-            GetExitCodeProcess(child.hProcess, &code) && code == expected)
-        {
-            FILE* file{};
-            if (_wfopen_s(&file, log, L"rb") == 0)
-            {
-                char output[8192]{};
-                std::fread(output, 1, sizeof(output) - 1, file);
-                std::fclose(file);
-                passed = std::strstr(output, "Native exit 0x8000DEAD") && std::strstr(output, "Exit stack") &&
-                         std::strstr(output, "Recent first-chance exception 0xC0000005") &&
-                         std::strstr(output, "stage diagnostic test");
-                if (!passed)
-                    std::fputs(output, stderr);
-            }
-        }
-        else
-        {
-            TerminateProcess(child.hProcess, 1);
-        }
-        CloseHandle(child.hThread);
-        CloseHandle(child.hProcess);
-    }
-    DeleteFileW(log);
-    return passed;
-}
-
 DWORD WINAPI WaitForPatchTest(LPVOID event)
 {
     WaitForSingleObject(event, INFINITE);
@@ -96,6 +42,15 @@ bool TestPatchRestore()
                  WriteGameplayPatches(patches, false) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
         memory[16] = 0xcc;
         passed = passed && !WriteGameplayPatches(patches, true) && memory[16] == 0xcc;
+        auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
+        auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
+        *start = Address(kFireStart);
+        *tick = memory;
+        passed = passed && !AttachFireCallbacks() && *start == Address(kFireStart);
+        *tick = Address(kFireUpdate);
+        passed = passed && AttachFireCallbacks() && *start == reinterpret_cast<void*>(&StartFire) &&
+                 *tick == reinterpret_cast<void*>(&UpdateFire) && nextFireStart == Address(kFireStart) &&
+                 nextFire == Address(kFireUpdate) && AttachFireCallbacks();
         image = nullptr;
         SetEvent(event);
         WaitForSingleObject(worker, INFINITE);
@@ -108,33 +63,8 @@ bool TestPatchRestore()
 }
 }
 
-int wmain(int argc, wchar_t** argv)
+int main()
 {
-    if (argc == 3)
-    {
-        void* volatile slot = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess"));
-        if (std::wcscmp(argv[1], L"--chained-exit") == 0)
-        {
-            const auto stub = LoadLibraryExW(L"JC2AssetComposition.asi", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
-            if (!stub)
-                return 11;
-            slot = reinterpret_cast<void*>(GetProcAddress(stub, "JC2RecordExit"));
-            if (!slot)
-                return 12;
-        }
-        else if (std::wcscmp(argv[1], L"--native-exit") != 0)
-            return 13;
-        void* volatile unknown = reinterpret_cast<void*>(&RaiseTestFault);
-        diagnostics::Start(&unknown, argv[2]);
-        if (unknown != reinterpret_cast<void*>(&RaiseTestFault))
-            return 14;
-        diagnostics::Start(&slot, argv[2]);
-        const diagnostics::Stage stage("diagnostic test");
-        RaiseTestFault();
-        reinterpret_cast<void(WINAPI*)(UINT)>(slot)(0x8000dead);
-        return 8;
-    }
-
     std::array<BYTE, 0xb00> owner{};
     std::array<BYTE, 0x200> entry{};
     Sensor stock{}, alternative{};
@@ -206,8 +136,6 @@ int wmain(int argc, wchar_t** argv)
     script[4] ^= 1;
     if (GrappleSprite(lua.data()))
         return 5;
-    if (!TestNativeExit(L"--native-exit", 0x8000dead) || !TestNativeExit(L"--chained-exit", 0x8000deac))
-        return 6;
     if (!WindowTransition(WM_ACTIVATEAPP, FALSE) || !WindowTransition(WM_ACTIVATE, WA_INACTIVE) ||
         !WindowTransition(WM_SIZE, SIZE_MINIMIZED) || !WindowTransition(WM_SIZE, SIZE_RESTORED) ||
         WindowTransition(WM_ACTIVATEAPP, TRUE) || WindowTransition(WM_PAINT, 0))
