@@ -135,18 +135,8 @@ inline unsigned RangeMultiplier(unsigned value)
     return value == 2 || value == 3 || value == 5 || value == 10 ? value : 1;
 }
 
-inline bool PreferRetained(unsigned mode, bool selectedObject, Point origin, Point previous, Point centre,
-                           bool retainedObject = false)
+inline bool PreferRetained(unsigned mode)
 {
-    if (!mode)
-        return true;
-    if (mode != 3 || selectedObject)
-        return false;
-    // A roof edge can have distant terrain behind it instead of sky.
-    const auto near = previous - origin;
-    const auto far = centre - origin;
-    const float depth = std::sqrt(Dot(near, near));
-    // A destructible can sit directly in front of a wall. The probe must still hit that object.
-    return std::sqrt(Dot(far, far)) > (retainedObject ? depth + 0.25f : depth * 1.1f + 1.0f);
+    return mode == 0;
 }
 }

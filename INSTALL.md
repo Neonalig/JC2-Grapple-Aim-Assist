@@ -30,7 +30,7 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 6. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.
 7. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
 
-8. Test a roof against distant terrain while falling. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
+8. Aim past a nearby roof or prop at reachable terrain while falling. Check the icon and hook go to the terrain. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
 9. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.

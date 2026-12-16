@@ -56,18 +56,9 @@ int main()
         !SameSurface(moved.World(initial.Local(movingAnchor)), {{18, 1, 0}, {0, 1, 0}}))
         return 10;
 
-    if (!PreferRetained(0, false, {}, original.point, {}) ||
-        !PreferRetained(3, false, {}, original.point, {0, 0, 80}) ||
-        PreferRetained(3, false, {}, original.point, {0, 0, 51}) ||
-        PreferRetained(3, true, {}, original.point, {0, 0, 80}) ||
-        PreferRetained(2, false, {}, original.point, {0, 0, 80}))
+    if (!PreferRetained(0) || PreferRetained(1) || PreferRetained(2) || PreferRetained(3))
         return 11;
-    const Point prop{0, 0, 5};
-    if (!PreferRetained(3, false, {}, prop, {0, 0, 5.5f}, true) ||
-        PreferRetained(3, true, {}, prop, {0, 0, 5.5f}, true) ||
-        PreferRetained(3, false, {}, prop, {0, 0, 4.5f}, true) ||
-        PreferRetained(3, false, {}, prop, {0, 0, 5.5f}) ||
-        !SameSurface(original, {{0, 0, 50}, {0, 1, 0}}, true) ||
+    if (!SameSurface(original, {{0, 0, 50}, {0, 1, 0}}, true) ||
         SameSurface(original, {{0, 0, 49}, {0, 1, 0}}, true))
         return 13;
     for (unsigned n = 0; n <= 11; ++n)

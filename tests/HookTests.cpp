@@ -120,11 +120,12 @@ bool TestAvailability(BYTE* memory)
     TrackPlayer(owner, device);
     if (CheckAvailability() || !gameplayHooks)
         return false;
-    // Replay the three gaps between hook removal and the next CanFire approval.
-    for (const auto gap : {250u, 253u, 259u})
+    // An unavailable grapple must never retain aim during cooldown.
+    for (const auto gap : {250u, 253u, 259u, 500u, 800u, 950u})
     {
         TrackPlayer(owner, device, true);
         ObserveAvailability(nullptr, nullptr, character);
+        availability.lastAllowed = 0;
         availability.lastGrapple -= grapple::kShotMilliseconds + gap;
         pending = {memory, Shot{owner, device, {}, GetTickCount64(), 4}, GetTickCount64()};
         if (CheckAvailability() || !gameplayHooks || CanAssist(owner, device) || pending.action ||
@@ -134,7 +135,10 @@ bool TestAvailability(BYTE* memory)
             return false;
     }
     ObserveAvailability(nullptr, nullptr, character);
-    availability.lastGrapple = GetTickCount64() - 501;
+    availability.lastGrapple = GetTickCount64() - 1101;
+    if (CheckAvailability() || CanAssist(owner, device) || !gameplayHooks)
+        return false;
+    availability.lastAllowed = GetTickCount64() - 1001;
     if (CheckAvailability() || gameplayHooks || fireEnabled || *Address(0x61d71f) != 0x8b)
         return false;
     TrackPlayer(owner, device);

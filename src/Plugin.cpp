@@ -343,7 +343,7 @@ struct Availability
     ULONGLONG confirmed{};
     DWORD focus{};
     bool allowed{};
-    ULONGLONG lastGrapple{}, flightUntil{};
+    ULONGLONG lastAllowed{}, lastGrapple{}, flightUntil{};
     ULONGLONG launchTick{}, wireTick{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
@@ -354,12 +354,13 @@ struct Availability
                (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds)));
     }
 
-    // JC2 can keep CanFire false for another 260 ms after the launch or reel stops updating.
+    // Avoid reinstalling hooks during short landing and reel cooldowns. Ready still gates every shot.
     bool Recovering(ULONGLONG now) const
     {
-        constexpr ULONGLONG recovery = 400;
-        return focus == focusEpoch.load() && lastGrapple &&
-               (grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds + recovery) ||
+        constexpr ULONGLONG recovery = 1000;
+        return focus == focusEpoch.load() &&
+               ((lastAllowed && grapple::Fresh(now, lastAllowed, recovery)) ||
+                (lastGrapple && grapple::Fresh(now, lastGrapple, grapple::kShotMilliseconds + recovery)) ||
                 (flightUntil && grapple::Fresh(now, flightUntil, recovery)));
     }
 
@@ -429,6 +430,8 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     {
         availability.allowed = allowed;
         availability.confirmed = GetTickCount64();
+        if (allowed)
+            availability.lastAllowed = availability.confirmed;
     }
     ReleaseSRWLockExclusive(&shotLock);
     if (local && logging)
@@ -800,11 +803,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const float fraction = Read<float>(sensor, 0x18);
     const auto centre = Read<Point>(sensor, kAimPoint);
     const bool directHit = fraction >= 0.0f && fraction < 1.0f;
-    Contact previous{};
-    const bool retain = frame.retained.mode && frame.missedRay.world &&
-        WorldContact(frame.retained, previous) &&
-        grapple::PreferRetained(normal, StockTarget(sensor) != nullptr, frame.missedRay.ray.origin,
-                                previous.point, centre, frame.retained.kind == TargetKind::Objects);
+    const bool retain = grapple::PreferRetained(normal) && frame.retained.mode && frame.missedRay.world;
     Contact contact{};
     float probeFraction{};
     PhysicsAnchor physics;
