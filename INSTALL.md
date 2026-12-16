@@ -18,7 +18,7 @@ Install Asset Composition first. Choose Keep Multiple under Crash Dumps. Load a 
 
 For isolation, set `HookMask=7` in the Grapple INI to leave the launch path untouched. Test the same save. Use `HookMask=0` to test only the controller and focus checks. Restore `HookMask=15` for normal play. Partial masks are for testing only.
 
-## Preview Test
+## Gameplay Checks
 
 Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
 
