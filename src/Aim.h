@@ -129,8 +129,20 @@ inline bool SameSurface(Contact previous, Contact current)
     return Dot(delta, delta) <= 0.25f * 0.25f && Dot(previous.normal, current.normal) >= 0.8f;
 }
 
-inline bool StockAimTakesPriority(unsigned grappleMode, unsigned color)
+inline unsigned RangeMultiplier(unsigned value)
 {
-    return grappleMode != 0 || color != 0;
+    return value == 2 || value == 3 || value == 5 || value == 10 ? value : 1;
+}
+
+inline bool PreferRetained(unsigned mode, bool selectedObject, Point origin, Point previous, Point centre)
+{
+    if (!mode)
+        return true;
+    if (mode != 3 || selectedObject)
+        return false;
+    // A roof edge can have distant terrain behind it instead of sky.
+    const auto near = previous - origin;
+    const auto far = centre - origin;
+    return std::sqrt(Dot(far, far)) > std::sqrt(Dot(near, near)) * 1.1f + 1.0f;
 }
 }

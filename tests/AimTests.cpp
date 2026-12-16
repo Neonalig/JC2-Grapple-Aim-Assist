@@ -56,6 +56,13 @@ int main()
         !SameSurface(moved.World(initial.Local(movingAnchor)), {{18, 1, 0}, {0, 1, 0}}))
         return 10;
 
-    if (StockAimTakesPriority(0, 0) || !StockAimTakesPriority(3, 0) || !StockAimTakesPriority(0, 3))
+    if (!PreferRetained(0, false, {}, original.point, {}) ||
+        !PreferRetained(3, false, {}, original.point, {0, 0, 80}) ||
+        PreferRetained(3, false, {}, original.point, {0, 0, 51}) ||
+        PreferRetained(3, true, {}, original.point, {0, 0, 80}) ||
+        PreferRetained(2, false, {}, original.point, {0, 0, 80}))
         return 11;
+    for (unsigned n = 0; n <= 11; ++n)
+        if (RangeMultiplier(n) != ((n == 2 || n == 3 || n == 5 || n == 10) ? n : 1))
+            return 12;
 }

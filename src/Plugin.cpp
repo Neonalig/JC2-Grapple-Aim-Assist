@@ -1,10 +1,12 @@
 #include "Aim.h"
+#include "JC2Grapple.h"
 #include "JC2Workers.h"
 #include "JC2Logging.h"
 #include "JC2Callbacks.h"
 
 #include <Windows.h>
 #include <CommCtrl.h>
+#include <mmsystem.h>
 #include <TlHelp32.h>
 
 #include <array>
@@ -158,6 +160,8 @@ std::atomic<DWORD> gameplayThread{};
 unsigned hookMask = 15;
 std::atomic<bool> fireEnabled{};
 bool logging;
+bool clickOnMiss;
+unsigned rangeMultiplier = 1;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
 std::array<bool, 3> allowedTargets{true, true, true};
@@ -326,7 +330,7 @@ void Publish(const Shot& shot)
 {
     AcquireSRWLockExclusive(&shotLock);
     published = shot;
-    hudSnagged.store(shot.owner != nullptr);
+    hudSnagged.store(shot.anchor.mode != 0);
     ReleaseSRWLockExclusive(&shotLock);
 }
 
@@ -601,11 +605,31 @@ HudTarget ProjectGrappleIcon(Point point, unsigned color, ULONGLONG now, DWORD f
     return target;
 }
 
+void ApplyRange(const BYTE* owner)
+{
+    const auto [base, live] = jc2::PlayerGrappleRange(owner);
+    // Fire cleanup restores the configured range. Leave the in-flight bonus alone.
+    if (!live || !(base > 0 && std::isfinite(base * rangeMultiplier)) || *live != base)
+        return;
+    *live = base * rangeMultiplier;
+    static bool reported{};
+    if (!reported && logging)
+    {
+        char message[96];
+        std::snprintf(message, sizeof(message), "Grapple range %.1f m, extended to %.1f m.", base, base * rangeMultiplier);
+        Log(message);
+        reported = true;
+    }
+}
+
 unsigned __fastcall ShowGrappleReticle(void* device, void*)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::ShowGrappleReticle");
     using Reticle = unsigned(__thiscall*)(void*);
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
+    if (rangeMultiplier > 1 && OnGameplayThread() && frame.owner && frame.owner == LocalPlayer() &&
+        PlayerDevice(frame.owner) == device && ActiveFocus(frame.focus))
+        ApplyRange(frame.owner);
     reticleRead = false;
     const unsigned normal = native(device);
     if (!OnGameplayThread())
@@ -614,11 +638,11 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     if (!owner || frame.owner != owner || PlayerDevice(owner) != device)
         return normal;
 
-    const auto clear = [&] {
+    const auto clear = [&](bool miss = false) {
         if (frame.snapped)
             Log("Released the retained grapple target.");
         frame.snapped = false;
-        Publish({});
+        Publish(miss && clickOnMiss ? Shot{owner, device, {}, GetTickCount64(), frame.focus} : Shot{});
     };
     if (!reticleRead || !ActiveFocus(frame.focus) || !FirstGrapple(owner, device))
     {
@@ -632,17 +656,15 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const float fraction = Read<float>(sensor, 0x18);
     const auto centre = Read<Point>(sensor, kAimPoint);
     const bool directHit = fraction >= 0.0f && fraction < 1.0f;
-    if (grapple::StockAimTakesPriority(normal, Read<unsigned>(sensor, kAimColor)))
-    {
-        frame.retained = directHit ? CenteredAnchor(sensor, {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
-        clear();
-        return normal;
-    }
-
+    Contact previous{};
+    const bool retain = frame.retained.mode && frame.missedRay.world &&
+        WorldContact(frame.retained, previous) &&
+        grapple::PreferRetained(normal, StockTarget(sensor) != nullptr, frame.missedRay.ray.origin,
+                                previous.point, centre);
     Contact contact{};
     float probeFraction{};
     PhysicsAnchor physics;
-    if (ProbeRetained(now, contact, probeFraction, physics))
+    if (retain && ProbeRetained(now, contact, probeFraction, physics))
     {
         const LiveTarget live(frame.retained.target);
         const SensorTarget target{frame.retained.target.link, 0, &contact.point};
@@ -679,8 +701,8 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         }
         Write(device, 0x44, normal);
     }
-    frame.retained = {};
-    clear();
+    frame.retained = directHit ? CenteredAnchor(sensor, {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
+    clear(normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds));
     return normal;
 }
 
@@ -813,6 +835,36 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     pushBoolean(lua, available);
 }
 
+void PlayClick()
+{
+    // Two short, damped impacts in a mono PCM WAV. PlaySound reads this memory asynchronously.
+    static const auto wav = [] {
+        constexpr unsigned samples = 2400;
+        std::array<BYTE, 44 + samples * 2> bytes{};
+        std::memcpy(bytes.data(), "RIFF....WAVEfmt ", 16);
+        Write(bytes.data(), 4, static_cast<DWORD>(bytes.size() - 8));
+        Write(bytes.data(), 16, 16u);
+        Write(bytes.data(), 20, 0x00010001u);
+        Write(bytes.data(), 24, 24000u);
+        Write(bytes.data(), 28, 48000u);
+        Write(bytes.data(), 32, 0x00100002u);
+        std::memcpy(bytes.data() + 36, "data", 4);
+        Write(bytes.data(), 40, samples * 2);
+        unsigned seed = 17;
+        for (unsigned i = 0; i < samples; ++i)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            const double t = static_cast<double>(i % 1200) / 24000;
+            const double noise = static_cast<double>(seed >> 16) / 32768 - 1;
+            const double impact = noise * std::exp(-520 * t) + std::sin((i < 1200 ? 9600 : 5900) * t) * std::exp(-240 * t);
+            Write(bytes.data(), 44 + i * 2, static_cast<short>(impact * (i < 1200 ? 8500 : 4000)));
+        }
+        return bytes;
+    }();
+    if (!PlaySoundA(reinterpret_cast<LPCSTR>(wav.data()), nullptr, SND_ASYNC | SND_MEMORY | SND_NODEFAULT | SND_NOSTOP))
+        Log("Could not play the missed grapple click.");
+}
+
 void __fastcall StartFire(void* action, void*, const void* reference)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::StartFire");
@@ -832,14 +884,31 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     const auto shot = published;
     ReleaseSRWLockShared(&shotLock);
     const auto now = GetTickCount64();
-    const bool useTarget = shot.owner == owner && ActiveFocus(shot.focus) &&
-                           grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) && FirstGrapple(owner, shot.device);
+    const bool current = shot.owner == owner && ActiveFocus(shot.focus) &&
+                         grapple::Fresh(now, shot.time, grapple::kShotMilliseconds) && FirstGrapple(owner, shot.device);
+    const bool useTarget = current && shot.anchor.mode;
+    const bool miss = current && clickOnMiss && !shot.anchor.mode && !Read<unsigned>(shot.device, 0x44);
     native(action, reference);
     const unsigned mode = Read<unsigned>(action, 0x38);
     const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4);
     AcquireSRWLockExclusive(&shotLock);
     pending = useTarget && firstShot ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
+    const auto* device = PlayerDevice(owner);
+    if (firstShot && miss && device == shot.device && !Read<unsigned>(device, 0x44))
+    {
+        // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
+        Write(action, 0x33, BYTE{1});
+        Log("Cancelled a first grapple with no target.");
+        PlayClick();
+    }
+    else if (firstShot && logging && device)
+    {
+        char message[128];
+        std::snprintf(message, sizeof(message), "First grapple mode %u, %s, device target %u.", mode,
+                      useTarget ? "retained aim" : "stock aim", Read<unsigned>(device, 0x44));
+        Log(message);
+    }
 }
 
 void ClearPending(const PendingShot& armed)
@@ -1026,6 +1095,29 @@ AIM_THUNK(ShotLoadEax, CharacterAim, 28)
 AIM_THUNK(ShotLoadEcx, CharacterAim, 24)
 AIM_THUNK(ShotLoadEdx, CharacterAim, 20)
 AIM_THUNK(ShotLoadEsi, CharacterAim, 4)
+// The upper-body launch caches the full sensor for orientation. Redirect only its final point.
+const BYTE* __cdecl LaunchSensor(const BYTE* stock)
+{
+    return shotAim ? shotAim : stock;
+}
+
+__declspec(naked) void UpperBodyPoint()
+{
+    SAVE_AIM_STATE
+    __asm {
+        push esi
+        call LaunchSensor
+        mov [ebp + 4], eax
+        fxrstor [esp + 4]
+        mov esp, ebp
+        popad
+        popfd
+        add esi, 0x44
+        push dword ptr [esp]
+        mov dword ptr [esp + 4], 0
+        ret
+    }
+}
 #undef AIM_THUNK
 #undef RESTORE_AIM_STATE
 #undef SAVE_AIM_STATE
@@ -1174,6 +1266,7 @@ auto& GameplayPatches()
         {0x61d9e8, reinterpret_cast<Hook>(&ShotLoadEcx), 0xe8, {0x8b, 0x8e, 0x34, 0x0a, 0, 0}, 6},
         {0x61da12, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
         // The orientation path at 0x61dabb writes sensor+0x47c. It needs the full native sensor.
+        {0x61de65, reinterpret_cast<Hook>(&UpperBodyPoint), 0xe8, {0x6a, 0, 0x83, 0xc6, 0x44}, 5},
         {0x61e031, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e19c, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e1c6, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
@@ -1445,6 +1538,8 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
         return;
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
+    rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
+    clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 0, ini) != 0;
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;
     if (logging)
         DeleteFileW(logPath);

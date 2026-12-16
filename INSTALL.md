@@ -8,6 +8,8 @@ Requires Asset Composition 0.7.5 or later, Just Cause 2 for Steam, Win32 executa
 
 Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
 
+Set `RangeMultiplier` to `1` (default), `2`, `3`, `5` or `10`. Set `ClickOnMiss=1` for a click instead of an empty first shot. The default is `0`. Use Independent Tether 2.0.20 or later for longer flights if installed.
+
 Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
 
 ## Black Market Test
@@ -26,6 +28,9 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 4. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
 5. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.
 6. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
+
+7. Test a roof against distant terrain while falling. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
+8. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 

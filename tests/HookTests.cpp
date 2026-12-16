@@ -113,6 +113,44 @@ int main()
     if (result != alternateAim || Read<const BYTE*>(ownerAddress, kCharacterAim) != stockAim)
         return 2;
 
+    DWORD zero = 1;
+    __asm {
+        mov esi, stockAim
+        call UpperBodyPoint
+        pop zero
+        mov result, esi
+    }
+    if (zero || result != alternateAim + kAimPoint)
+        return 11;
+    shotAim = nullptr;
+    __asm {
+        mov esi, stockAim
+        call UpperBodyPoint
+        pop zero
+        mov result, esi
+    }
+    if (zero || result != stockAim + kAimPoint)
+        return 12;
+
+    std::array<BYTE, 0x240> grapple{}, settings{}, live{}, actions{};
+    Write(owner.data(), 0x484, actions.data());
+    Write(actions.data(), 0x54, grapple.data());
+    Write(grapple.data(), 0x224, settings.data());
+    Write(grapple.data(), 0xe0, live.data());
+    Write(settings.data(), 0x18c, 75.0f);
+    Write(live.data(), 0xa0, 75.0f);
+    rangeMultiplier = 5;
+    ApplyRange(ownerAddress);
+    ApplyRange(ownerAddress);
+    if (Read<float>(live.data(), 0xa0) != 375.0f ||
+        jc2::PlayerGrappleRange(ownerAddress).FlightTimeout() != 6000 ||
+        jc2::PlayerGrappleRange(nullptr).FlightTimeout() != 1200)
+        return 13;
+    Write(live.data(), 0xa0, 475.0f);
+    ApplyRange(ownerAddress);
+    if (Read<float>(live.data(), 0xa0) != 475.0f)
+        return 14;
+
     frame.sensor = stockAim;
     reticleSensor = alternateAim;
     __asm {
