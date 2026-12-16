@@ -2,6 +2,7 @@
 #include "MissAudio.h"
 #include "JC2Audio.h"
 #include "JC2Grapple.h"
+#include "JC2Gameplay.h"
 #include "JC2Workers.h"
 #include "JC2Logging.h"
 #include "JC2Callbacks.h"
@@ -1328,12 +1329,13 @@ bool AttachFireCallbacks()
 }
 
 HWND gameplayWindow;
+UINT_PTR gameplayTimer;
 bool gameplayHooks;
 bool resetBeforeRearming;
 ULONGLONG rearmAfter;
 unsigned rearmAttempts;
 
-void SuspendGameplayHooks()
+void SuspendGameplayHooks(bool menu = false)
 {
     fireEnabled.store(false);
     queuedClick.store(0);
@@ -1347,12 +1349,36 @@ void SuspendGameplayHooks()
         if (SetGameplayHooks(false))
         {
             gameplayHooks = false;
-            Log("Restored stock grapple instructions before the window transition.");
+            Log(menu ? "Restored stock grapple instructions outside gameplay." :
+                       "Restored stock grapple instructions before the window transition.");
             return;
         }
         Sleep(0);
     }
-    Log("Could not restore stock grapple instructions before the window transition.");
+    Log("Could not restore stock grapple instructions during a transition.");
+}
+
+bool CheckGameplay(const jc2::GameplayState& state)
+{
+    // A busy worker may have prevented restoration during the transition.
+    if (gameplayHooks && resetBeforeRearming)
+    {
+        if (GetTickCount64() >= rearmAfter)
+            SuspendGameplayHooks(true);
+        return false;
+    }
+    if (state.Interactive())
+        return state.advancing;
+    if (gameplayHooks)
+    {
+        char message[128];
+        std::snprintf(message, sizeof(message), "Leaving gameplay. HUD %u, pending %u, input %u, paused %u.",
+                      state.hud, state.pending, state.context, unsigned(state.paused));
+        Log(message);
+        SuspendGameplayHooks(true);
+        ResetAim();
+    }
+    return false;
 }
 
 bool WindowTransition(UINT message, WPARAM state)
@@ -1364,10 +1390,20 @@ bool WindowTransition(UINT message, WPARAM state)
 LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPARAM data, UINT_PTR id, DWORD_PTR)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::GameplayWindowProc");
+    // The controller can stop ticking while the PDA owns input.
+    if (message == WM_TIMER && gameplayTimer && state == gameplayTimer)
+    {
+        if (gameplayHooks)
+            CheckGameplay(jc2::ReadGameplayState(image));
+        return 0;
+    }
     if (WindowTransition(message, state))
         SuspendGameplayHooks();
     if (message == WM_NCDESTROY)
     {
+        if (gameplayTimer)
+            KillTimer(window, gameplayTimer);
+        gameplayTimer = 0;
         RemoveWindowSubclass(window, &GameplayWindowProc, id);
         gameplayWindow = nullptr;
     }
@@ -1385,8 +1421,13 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         next(controller);
         return;
     }
-    if (OnGameplayThread() && gameplayHooks && !InForeground())
-        SuspendGameplayHooks();
+    if (OnGameplayThread() && gameplayHooks)
+    {
+        if (!InForeground())
+            SuspendGameplayHooks();
+        else
+            CheckGameplay(jc2::ReadGameplayState(image));
+    }
     next(controller);
 
     const auto* owner = LocalPlayer();
@@ -1394,7 +1435,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         return;
 
     const auto focus = focusEpoch.load();
-    if (!ActiveFocus(focus))
+    if (!ActiveFocus(focus) || !CheckGameplay(jc2::ReadGameplayState(image)))
         return;
     if (!gameplayWindow)
     {
@@ -1405,6 +1446,9 @@ void __fastcall AfterPlayerAim(void* controller, void*)
             return;
         gameplayThread.store(thread);
         gameplayWindow = window;
+        gameplayTimer = SetTimer(window, reinterpret_cast<UINT_PTR>(&gameplayTimer), 25, nullptr);
+        if (!gameplayTimer)
+            Log("Menu state timer unavailable. Using controller updates only.");
     }
     if (gameplayHooks && OnGameplayThread() && clickOnMiss)
         PlayQueuedClick(focus);

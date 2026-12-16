@@ -52,6 +52,42 @@ bool TestPatchRestore()
                      std::memcmp(Address(0x61dabb), sensorLoad, sizeof(sensorLoad)) == 0 &&
                      SetGameplayHooks(false) && *Address(0x61d71f) == 0x8b;
         }
+        auto* hud = memory + 0x200;
+        auto* input = memory + 0x400;
+        auto* clock = memory + 0x600;
+        Write(memory, 0xD8FC20, hud);
+        Write(memory, 0xD96074, input);
+        Write(memory, 0xD8FD24, clock);
+        Write(hud, 0x1A4, 4u);
+        Write(hud, 0x1A0, 15u);
+        Write(clock, 0x18, 0.016f);
+        passed = passed && jc2::ReadGameplayState(image).Active();
+        for (unsigned scenario = 0; scenario < 4; ++scenario)
+        {
+            resetBeforeRearming = false;
+            gameplayHooks = SetGameplayHooks(true);
+            fireEnabled = true;
+            queuedClick = 42;
+            hudSnagged = true;
+            Write(clock, 0x18, 0.0f);
+            passed = passed && !CheckGameplay(jc2::ReadGameplayState(image)) && gameplayHooks;
+            Write(clock, 0x18, 0.016f);
+            Write(hud, 0x1A0, scenario == 0 ? 2u : 15u);
+            Write(hud, 0x1A4, scenario == 1 ? 2u : 4u);
+            Write(input, 0x164, scenario == 2 ? 3u : 0u);
+            clock[8] = scenario == 3;
+            passed = passed && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks &&
+                     !fireEnabled && !queuedClick && !hudSnagged && *Address(0x61d71f) == 0x8b;
+            Write(hud, 0x1A0, 15u);
+            Write(hud, 0x1A4, 4u);
+            Write(input, 0x164, 0u);
+            clock[8] = 0;
+            passed = passed && CheckGameplay(jc2::ReadGameplayState(image));
+        }
+        gameplayHooks = SetGameplayHooks(true);
+        resetBeforeRearming = true;
+        rearmAfter = 0;
+        passed = passed && gameplayHooks && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks;
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);
