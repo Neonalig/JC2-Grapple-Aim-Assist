@@ -1153,13 +1153,10 @@ bool WriteGameplayPatches(Patch (&patches)[Count], bool enable)
     return ready;
 }
 
-bool SetGameplayHooks(bool enable)
+auto& GameplayPatches()
 {
-    const jc2::HandlerScope handler("GrappleAimAssist::SetGameplayHooks");
-    if (!hookMask)
-        return true;
     using Hook = const void*;
-    Patch patches[]{
+    static Patch patches[]{
         RedirectCall(0x5df8aa, kAimUpdate, reinterpret_cast<Hook>(&ObserveAim)),
         RedirectCall(0x704966, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
         RedirectCall(0x814758, kCastRay, reinterpret_cast<Hook>(&CaptureRay)),
@@ -1176,11 +1173,21 @@ bool SetGameplayHooks(bool enable)
         {0x61d8a4, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61d9e8, reinterpret_cast<Hook>(&ShotLoadEcx), 0xe8, {0x8b, 0x8e, 0x34, 0x0a, 0, 0}, 6},
         {0x61da12, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
-        {0x61dabb, reinterpret_cast<Hook>(&ShotLoadEdx), 0xe8, {0x8b, 0x96, 0x34, 0x0a, 0, 0}, 6},
+        // The orientation path at 0x61dabb writes sensor+0x47c. It needs the full native sensor.
         {0x61e031, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e19c, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61e1c6, reinterpret_cast<Hook>(&ShotLoadEsi), 0xe8, {0x8b, 0xb6, 0x34, 0x0a, 0, 0}, 6},
     };
+    return patches;
+}
+
+bool SetGameplayHooks(bool enable)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::SetGameplayHooks");
+    if (!hookMask)
+        return true;
+    using Hook = const void*;
+    auto& patches = GameplayPatches();
     for (auto& patch : patches)
     {
         const unsigned group = patch.redirect == reinterpret_cast<Hook>(&ObserveAim) || patch.redirect == reinterpret_cast<Hook>(&CaptureRay) ? 1 :

@@ -42,6 +42,16 @@ bool TestPatchRestore()
                  WriteGameplayPatches(patches, false) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
         memory[16] = 0xcc;
         passed = passed && !WriteGameplayPatches(patches, true) && memory[16] == 0xcc;
+        for (const auto& patch : GameplayPatches())
+            std::memcpy(Address(patch.va), patch.expected.data(), patch.size);
+        constexpr BYTE sensorLoad[]{0x8b, 0x96, 0x34, 0x0a, 0, 0};
+        std::memcpy(Address(0x61dabb), sensorLoad, sizeof(sensorLoad));
+        for (int cycle = 0; cycle < 2; ++cycle)
+        {
+            passed = passed && SetGameplayHooks(true) && *Address(0x61d71f) == 0xe8 &&
+                     std::memcmp(Address(0x61dabb), sensorLoad, sizeof(sensorLoad)) == 0 &&
+                     SetGameplayHooks(false) && *Address(0x61d71f) == 0x8b;
+        }
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);

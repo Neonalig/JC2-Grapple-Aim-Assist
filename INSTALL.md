@@ -12,11 +12,13 @@ Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2Grapple
 
 ## Black Market Test
 
-Install Asset Composition first. Enable Local Minidump, Keep Multiple and Sample Workers. Load a save, place a beacon and open the Black Market twice. If JC2 closes, save both logs and the latest dumps before restarting.
+Install Asset Composition first. Choose Keep Multiple under Crash Dumps. Load a save, place a beacon and open the Black Market twice. If JC2 closes, save both logs and the latest dumps before restarting.
 
 For isolation, set `HookMask=7` in the Grapple INI to leave the launch path untouched. Test the same save. Use `HookMask=0` to test only the controller and focus checks. Restore `HookMask=15` for normal play. Partial masks are for testing only.
 
 ## Preview Test
+
+Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
 
 1. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
 2. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling and under the parachute.
