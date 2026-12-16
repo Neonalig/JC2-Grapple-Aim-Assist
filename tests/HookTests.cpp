@@ -29,7 +29,7 @@ void RaiseTestFault()
     }
 }
 
-bool TestNativeExit()
+bool TestNativeExit(const wchar_t* mode, DWORD expected)
 {
     wchar_t directory[MAX_PATH], log[MAX_PATH], executable[MAX_PATH];
     if (!GetTempPathW(ARRAYSIZE(directory), directory) || !GetTempFileNameW(directory, L"jca", 0, log))
@@ -40,12 +40,12 @@ bool TestNativeExit()
     wchar_t command[MAX_PATH * 2 + 40];
     bool passed = false;
     if (GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable)) &&
-        swprintf_s(command, L"\"%ls\" --native-exit \"%ls\"", executable, log) > 0 &&
+        swprintf_s(command, L"\"%ls\" %ls \"%ls\"", executable, mode, log) > 0 &&
         CreateProcessW(executable, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &child))
     {
         DWORD code{};
         if (WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0 &&
-            GetExitCodeProcess(child.hProcess, &code) && code == 0x8000dead)
+            GetExitCodeProcess(child.hProcess, &code) && code == expected)
         {
             FILE* file{};
             if (_wfopen_s(&file, log, L"rb") == 0)
@@ -110,9 +110,24 @@ bool TestPatchRestore()
 
 int wmain(int argc, wchar_t** argv)
 {
-    if (argc == 3 && std::wcscmp(argv[1], L"--native-exit") == 0)
+    if (argc == 3)
     {
         void* volatile slot = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess"));
+        if (std::wcscmp(argv[1], L"--chained-exit") == 0)
+        {
+            const auto stub = LoadLibraryExW(L"JC2AssetComposition.asi", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+            if (!stub)
+                return 11;
+            slot = reinterpret_cast<void*>(GetProcAddress(stub, "JC2RecordExit"));
+            if (!slot)
+                return 12;
+        }
+        else if (std::wcscmp(argv[1], L"--native-exit") != 0)
+            return 13;
+        void* volatile unknown = reinterpret_cast<void*>(&RaiseTestFault);
+        diagnostics::Start(&unknown, argv[2]);
+        if (unknown != reinterpret_cast<void*>(&RaiseTestFault))
+            return 14;
         diagnostics::Start(&slot, argv[2]);
         const diagnostics::Stage stage("diagnostic test");
         RaiseTestFault();
@@ -191,7 +206,7 @@ int wmain(int argc, wchar_t** argv)
     script[4] ^= 1;
     if (GrappleSprite(lua.data()))
         return 5;
-    if (!TestNativeExit())
+    if (!TestNativeExit(L"--native-exit", 0x8000dead) || !TestNativeExit(L"--chained-exit", 0x8000deac))
         return 6;
     if (!WindowTransition(WM_ACTIVATEAPP, FALSE) || !WindowTransition(WM_ACTIVATE, WA_INACTIVE) ||
         !WindowTransition(WM_SIZE, SIZE_MINIMIZED) || !WindowTransition(WM_SIZE, SIZE_RESTORED) ||

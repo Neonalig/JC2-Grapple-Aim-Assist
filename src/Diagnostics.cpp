@@ -133,13 +133,17 @@ void Start(void* volatile* exitSlot, const wchar_t* path)
         pluginBase = memory.AllocationBase;
     const bool observing = AddVectoredExceptionHandler(0, &ObserveFault) != nullptr;
 
-    const auto expected = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess"));
-    nextExit = reinterpret_cast<Exit>(expected);
+    const auto native = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ExitProcess"));
+    const auto composition = GetModuleHandleW(L"JC2AssetComposition.asi");
+    const auto observer = composition ? reinterpret_cast<void*>(GetProcAddress(composition, "JC2RecordExit")) : nullptr;
+    const auto expected = *exitSlot;
     DWORD protection{};
     bool armed = false;
     auto* page = const_cast<void**>(exitSlot);
-    if (expected && VirtualProtect(page, sizeof(*exitSlot), PAGE_READWRITE, &protection))
+    if (expected && (expected == native || expected == observer) &&
+        VirtualProtect(page, sizeof(*exitSlot), PAGE_READWRITE, &protection))
     {
+        nextExit = reinterpret_cast<Exit>(expected);
         armed = InterlockedCompareExchangePointer(exitSlot, reinterpret_cast<void*>(&RecordExit), expected) == expected;
         DWORD unused{};
         VirtualProtect(page, sizeof(*exitSlot), protection, &unused);
