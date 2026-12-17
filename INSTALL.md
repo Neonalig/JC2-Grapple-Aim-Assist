@@ -8,7 +8,7 @@ Requires Asset Composition 0.7.18 or later, Just Cause 2 for Steam, Win32 execut
 
 Change the options in Vortex or edit `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
 
-Set `RangeMultiplier` to `1` (default), `2`, `3`, `5` or `10`. Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses three effects from JC2's own sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
+Set `RangeMultiplier` to `1`, `1.5` (default), `2`, `3`, `5` or `10`. Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
 
 Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off in releases and on in previews.
 
@@ -20,11 +20,11 @@ For isolation, set `HookMask=7` in the Grapple INI to leave the launch path unto
 
 ## Gameplay Checks
 
-Step Over is on by default. Set `StepOver=0` for manual wall jumps. Grapple just below a flat roof and hold Move Forward. Rico should release the wire, rise and land on the roof. Repeat lower on a tall wall, under an overhang and on a vehicle. Rico should stay attached. Test a second grapple while holding forward. Pull back or deploy the parachute during a jump to cancel the assist. Save the Step Over log lines if a jump misses.
+Step Over is on by default. Set `StepOver=0` for manual wall jumps. Grapple just below a flat roof, then directly at its edge. Hold Move Forward. Rico should release the wire, rise and land on the roof. Repeat at a low parapet or bridge rail with a landing behind it. Test a tall wall, an overhang and a vehicle. Rico should stay attached. Test a second grapple while holding forward. Pull back or deploy the parachute during a jump to cancel the assist. Save the Step Over log lines if a jump misses.
 
 Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Change display mode and check that assist resumes. Fire again while hanging on the wall. Repeat on foot.
 
-1. Chain at least six grapples, including short taps on nearby buildings. With Asset Composition's Frame Profiler enabled, press F10 before and after the run. Filter by GrappleAimAssist. Check for repeated RemoveHooks and InstallHooks calls after landing.
+1. Walk and sweep the camera past roof edges for 5 to 10 seconds with Asset Composition's Frame Profiler recording. Check `GrappleAimAssist::RetainedRaycast` in the slow frames. Chain six grapples and check that brief drops in grapple availability leave the hooks installed.
 2. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.
 3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling, under the parachute, on a wall and hanging beneath a roof. From each grip, fire at a retained ledge and then at a direct target behind it.
 4. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.

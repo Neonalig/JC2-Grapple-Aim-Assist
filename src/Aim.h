@@ -35,16 +35,16 @@ struct WallHold
     const void* wire{};
     std::uint64_t since{};
     std::uint64_t last{};
-    bool attempted{};
+    std::uint64_t nextProbe{};
 
     bool Ready(const void* current, std::uint64_t now)
     {
         if (!current || current != wire || now - last > 150)
-            *this = {current, now, now, false};
+            *this = {current, now, now, 0};
         last = now;
-        if (!current || attempted || now - since < 180)
+        if (!current || now < nextProbe || now - since < 180)
             return false;
-        attempted = true;
+        nextProbe = now + 250;
         return true;
     }
 };
@@ -52,16 +52,17 @@ struct WallHold
 struct StepPath
 {
     Point landing{}, forward{};
+    float extraLift{};
 
     bool Guide(Point feet, Point& velocity) const
     {
         const auto delta = landing - feet;
         const auto remaining = Dot(delta, forward);
-        if (!(remaining > 0.08f && remaining < 2.4f && delta.y > -0.7f && delta.y < 2.0f &&
+        if (!(remaining > 0.08f && remaining < 2.4f && delta.y + extraLift > -0.85f && delta.y < 2.3f &&
               std::abs(delta.x * forward.z - delta.z * forward.x) < 0.32f))
             return false;
         // Clear the lip before crossing it, then let gravity finish the landing.
-        const float rise = delta.y + 0.30f;
+        const float rise = delta.y + 0.30f + extraLift;
         const float speed = rise > 0.15f ? 0.0f : std::fmin(5.5f, remaining * 16.0f);
         velocity = forward * speed;
         velocity.y = std::fmin(8.0f, rise * 18.0f);
@@ -69,43 +70,91 @@ struct StepPath
     }
 };
 
-template<class Cast>
-bool ClearLedge(Point feet, Point normal, Cast cast, StepPath& path)
+struct LedgeProbe
 {
+    const char* blockedBy = "wall direction";
+    float wallDistance{};
+    float rise{};
+    float roofSlope{};
+};
+
+template<class Cast>
+bool ClearLedge(Point feet, Point anchor, Point normal, Cast cast, StepPath& path, LedgeProbe& probe)
+{
+    probe = {};
     const float horizontal = std::hypot(normal.x, normal.z);
-    if (!(horizontal > 0.9f && horizontal < 1.1f && std::abs(normal.y) < 0.25f))
+    if (!(horizontal > 0.05f && std::isfinite(horizontal)))
         return false;
     const Point forward{-normal.x / horizontal, 0, -normal.z / horizontal};
     constexpr Point up{0, 1, 0};
-    Contact wall{}, landing{}, obstruction{};
-    if (!cast(Ray{feet + up * 0.4f, forward}, 1.25f, wall) || !(Dot(wall.normal, forward) < -0.9f))
+    constexpr float minRise = -0.55f;
+    constexpr float maxRise = 2.1f;
+    constexpr float roofStart = 3.8f;
+    // The native fixed wall grip already marks the wall plane.
+    probe.wallDistance = Dot(anchor - feet, forward);
+    probe.blockedBy = "wall distance";
+    if (!(probe.wallDistance >= -0.45f && probe.wallDistance <= 1.45f))
         return false;
-    const float reach = Dot(wall.point - feet, forward) + 0.65f;
-    const Point high = feet + up * 3.8f;
-    if (!cast(Ray{high + forward * reach, up * -1.0f}, 3.5f, landing))
-        return false;
-    const float rise = landing.point.y - feet.y;
-    if (!(landing.normal.y >= 0.85f && rise >= 0.45f && rise <= 1.75f))
-        return false;
-    const Point side{forward.z, 0, -forward.x};
-    for (float width : {0.0f, -0.28f, 0.28f})
+
+    Contact landing{}, obstruction{};
+    float reach{};
+    bool foundRoof = false;
+    const Point high = feet + up * roofStart;
+    probe.blockedBy = "roof ray";
+    for (const float inset : {0.65f, 1.0f})
     {
-        const Point start = feet + side * width;
-        if (cast(Ray{start + up, up}, rise + 1.3f, obstruction) ||
-            cast(Ray{start + up * (rise + 0.1f), forward}, reach, obstruction) ||
-            cast(Ray{start + up * (rise + 1.1f), forward}, reach, obstruction) ||
-            cast(Ray{start + up * (rise + 2.3f), forward}, reach, obstruction))
-            return false;
-        if (width != 0)
+        reach = probe.wallDistance + inset;
+        if (reach >= 2.4f || !cast(Ray{high + forward * reach, up * -1.0f}, roofStart - minRise + 0.05f, landing))
+            continue;
+        probe.rise = landing.point.y - feet.y;
+        probe.roofSlope = landing.normal.y;
+        probe.blockedBy = "roof slope or height";
+        if (probe.roofSlope >= 0.85f && probe.rise >= minRise && probe.rise <= maxRise)
         {
-            Contact edge{};
-            if (!cast(Ray{landing.point + side * width + up * 0.35f, up * -1.0f}, 0.7f, edge) ||
-                !(edge.normal.y >= 0.85f && std::abs(edge.point.y - landing.point.y) <= 0.12f))
-                return false;
+            foundRoof = true;
+            break;
         }
     }
-    path = {landing.point, forward};
-    return true;
+    if (!foundRoof)
+        return false;
+    const float clearance = std::fmax(0.0f, probe.rise);
+    const Point side{forward.z, 0, -forward.x};
+    const float startOffset = std::fmin(0.0f, probe.wallDistance - 0.15f);
+    for (float width : {-0.28f, 0.28f})
+    {
+        probe.blockedBy = "roof width";
+        Contact edge{};
+        if (!cast(Ray{landing.point + side * width + up * 0.35f, up * -1.0f}, 0.7f, edge) ||
+            !(edge.normal.y >= 0.85f && std::abs(edge.point.y - landing.point.y) <= 0.12f))
+            return false;
+    }
+    probe.blockedBy = "jump clearance";
+    const float span = reach - startOffset;
+    for (float lift : {0.0f, 0.35f, 0.70f, 1.05f})
+    {
+        const float height = clearance + lift;
+        if (height > maxRise)
+            break;
+        bool clear = true;
+        for (float width : {0.0f, -0.28f, 0.28f})
+        {
+            const Point start = feet + side * width + forward * startOffset;
+            if (cast(Ray{start + up, up}, height + 1.3f, obstruction) ||
+                cast(Ray{start + up * (height + 0.1f), forward}, span, obstruction) ||
+                cast(Ray{start + up * (height + 1.1f), forward}, span, obstruction) ||
+                cast(Ray{start + up * (height + 2.3f), forward}, span, obstruction))
+            {
+                clear = false;
+                break;
+            }
+        }
+        if (!clear)
+            continue;
+        probe.blockedBy = nullptr;
+        path = {landing.point, forward, height - probe.rise};
+        return true;
+    }
+    return false;
 }
 
 constexpr std::uint64_t kShotMilliseconds = 100;
@@ -189,7 +238,10 @@ struct alignas(16) Transform
     }
 };
 
-inline bool RetentionRay(Ray camera, Point target, float start, float limit, float cosine, Ray& candidate)
+constexpr float kRetainedSurfaceRadius = 0.25f;
+
+inline bool RetentionRay(Ray camera, Point target, float start, float limit, float cosine, Ray& candidate,
+                         float* probeLimit = nullptr)
 {
     const Point delta = target - camera.origin;
     const float length = std::sqrt(Dot(delta, delta));
@@ -199,6 +251,8 @@ inline bool RetentionRay(Ray camera, Point target, float start, float limit, flo
     if (!(Dot(direction, camera.direction) >= cosine))
         return false;
     candidate = {camera.origin, direction};
+    if (probeLimit)
+        *probeLimit = std::fmin(limit, length + kRetainedSurfaceRadius);
     return true;
 }
 
@@ -206,12 +260,13 @@ inline bool SameSurface(Contact previous, Contact current, bool sameObject = fal
 {
     const Point delta = current.point - previous.point;
     // Adjacent faces of the same prop can have different normals at an edge.
-    return Dot(delta, delta) <= 0.25f * 0.25f && (sameObject || Dot(previous.normal, current.normal) >= 0.8f);
+    return Dot(delta, delta) <= kRetainedSurfaceRadius * kRetainedSurfaceRadius &&
+           (sameObject || Dot(previous.normal, current.normal) >= 0.8f);
 }
 
-inline unsigned RangeMultiplier(unsigned value)
+inline float RangeMultiplier(float value)
 {
-    return value == 2 || value == 3 || value == 5 || value == 10 ? value : 1;
+    return value == 1.5f || value == 2 || value == 3 || value == 5 || value == 10 ? value : 1.0f;
 }
 
 inline bool PreferRetained(unsigned mode)

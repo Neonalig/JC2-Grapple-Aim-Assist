@@ -155,20 +155,15 @@ bool TestAvailability(BYTE* memory)
         if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || !gameplayHooks)
             return false;
     }
-    // Two beacon calls, each immediately after a successful availability check.
+    // Availability alone can drop for several seconds during live movement.
+    // The HUD transition below handles suspension when a beacon takes control.
     for (const auto elapsed : {501u, 2125u})
     {
         availability.lastGrapple = GetTickCount64() - elapsed;
-        if (ObserveAvailability(nullptr, nullptr, character) || CheckAvailability() || gameplayHooks ||
-            fireEnabled || CanAssist(owner, device) || *Address(0x61d71f) != 0x8b)
+        if (ObserveAvailability(nullptr, nullptr, character) || CheckAvailability() || !gameplayHooks ||
+            !fireEnabled || CanAssist(owner, device) || *Address(0x61d71f) != 0xe8)
             return false;
-        TrackPlayer(owner, device);
-        if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability() || rearmAfter)
-            return false;
-        resetBeforeRearming = false;
-        gameplayHooks = SetGameplayHooks(true);
-        fireEnabled = true;
-        if (!gameplayHooks)
+        if (!ObserveAvailability(memory, nullptr, character) || !CheckAvailability())
             return false;
     }
     TrackPlayer(owner, device, true);

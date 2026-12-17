@@ -181,7 +181,7 @@ bool clickOnMiss;
 bool stepOver;
 wchar_t audioArchive[MAX_PATH];
 std::atomic<std::uint64_t> queuedClick{};
-unsigned rangeMultiplier = 1;
+float rangeMultiplier = 1.5f;
 float generalScale = 1.0f;
 float flickScale = 1.0f;
 std::array<bool, 3> allowedTargets{true, true, true};
@@ -673,6 +673,21 @@ Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target =
 
 using Cast = bool(__thiscall*)(void*, const Ray*, float, float, RayHit*, void*, int, int, unsigned);
 
+bool CastAimRay(void* world, Ray ray, float start, float limit, RayHit& hit, int mask, int mode, unsigned group)
+{
+    using Init = void*(__thiscall*)(void*, void*, void*, void*);
+    using Filter = void(__thiscall*)(void*, unsigned);
+    alignas(16) BYTE collector[0xa0]{};
+    reinterpret_cast<Init>(Address(0x9acca0))(collector, nullptr, nullptr, nullptr);
+    Write(collector, 0, Address(0xeb4d74));
+    reinterpret_cast<Filter>(Address(0x5ef990))(collector, 1);
+    hit.details.fill(~0u);
+    hit.details[0] = hit.details[1] = 0;
+    const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
+    return cast(world, &ray, start, limit, &hit, collector, mask, mode, group) &&
+           hit.fraction >= 0.0f && hit.fraction < 1.0f;
+}
+
 struct StepSession
 {
     const BYTE* owner{};
@@ -768,10 +783,12 @@ void StopStep()
 void TryStepOver(const BYTE* owner, const BYTE* device)
 {
     static grapple::WallHold hold;
+    static const void* reportedWire{};
     const auto* wire = Read<const BYTE*>(device, 0x128);
     if (!wire && !step.owner)
     {
         hold = {};
+        reportedWire = nullptr;
         return;
     }
     const auto now = GetTickCount64();
@@ -822,24 +839,32 @@ void TryStepOver(const BYTE* owner, const BYTE* device)
     auto* world = Read<void*>(Address(0x118fff4));
     if (!world)
         return;
-    const auto cast = [world, owner](Ray ray, float distance, Contact& contact) {
-        using Init = void*(__thiscall*)(void*, void*, void*, void*);
-        alignas(16) BYTE collector[0xa0]{};
-        reinterpret_cast<Init>(Address(0x9acca0))(collector, nullptr, nullptr, nullptr);
-        Write(collector, 0, Address(0xec2e18));
+    const auto cast = [world](Ray ray, float distance, Contact& contact) {
         RayHit hit{};
-        if (!reinterpret_cast<Cast>(Address(kCastRay))(world, &ray, 0.0f, distance, &hit, collector, 1, 1,
-                                                     Read<unsigned>(owner, 0x30c)) ||
-            !(hit.fraction >= 0 && hit.fraction < 1))
+        if (!CastAimRay(world, ray, 0.0f, distance, hit, 0, 0, 0))
             return false;
         contact = {ray.origin + ray.direction * (distance * hit.fraction), hit.normal};
         return true;
     };
     grapple::StepPath path{};
     Point velocity{};
-    if (!grapple::ClearLedge(feet, Read<Point>(anchor, 0x30), cast, path) || !path.Guide(feet, velocity))
+    auto normal = Read<Point>(anchor, 0x30);
+    if (!(std::hypot(normal.x, normal.z) > 0.4f))
+        normal = Read<Point>(owner, 0x17c);
+    using ReadAnchor = Point*(__thiscall*)(const void*, Point*);
+    Point impact{};
+    reinterpret_cast<ReadAnchor>(Address(0x678000))(device, &impact);
+    grapple::LedgeProbe probe;
+    if (!grapple::ClearLedge(feet, impact, normal, cast, path, probe) || !path.Guide(feet, velocity))
     {
-        Log("Step Over found no clear landing above the wall grip.");
+        if (logging && reportedWire != wire)
+        {
+            reportedWire = wire;
+            char line[168];
+            std::snprintf(line, sizeof(line), "Step Over blocked by %s. Wall %.2f m, roof rise %.2f m, slope Y %.2f.",
+                          probe.blockedBy ? probe.blockedBy : "jump path", probe.wallDistance, probe.rise, probe.roofSlope);
+            Log(line);
+        }
         return;
     }
     const auto* jump = Address(0x1196d40);
@@ -928,27 +953,20 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
                                                    generalScale, flickScale);
     Ray candidate{};
     Contact expected{};
+    float probeLimit{};
     if (!WorldContact(frame.retained, expected) ||
-        !grapple::RetentionRay(miss.ray, expected.point, miss.start, miss.limit, cosine, candidate))
+        !grapple::RetentionRay(miss.ray, expected.point, miss.start, miss.limit, cosine, candidate, &probeLimit))
         return false;
 
-    // Use a separate collector with the stock camera filter for the extra ray.
-    using Init = void*(__thiscall*)(void*, void*, void*, void*);
-    using Filter = void(__thiscall*)(void*, unsigned);
-    alignas(16) BYTE probeCollector[0xa0]{};
-    reinterpret_cast<Init>(Address(0x9acca0))(probeCollector, nullptr, nullptr, nullptr);
-    Write(probeCollector, 0, Address(0xeb4d74));
-    reinterpret_cast<Filter>(Address(0x5ef990))(probeCollector, 1);
     RayHit probe{};
-    probe.details.fill(~0u);
-    probe.details[0] = probe.details[1] = 0;
-    const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
     reason = "probe missed";
-    if (!cast(miss.world, &candidate, miss.start, miss.limit, &probe, probeCollector, miss.mask, miss.mode, miss.group) ||
-        !(probe.fraction >= 0.0f && probe.fraction < 1.0f))
-        return false;
+    {
+        const jc2::HandlerScope raycast("GrappleAimAssist::RetainedRaycast");
+        if (!CastAimRay(miss.world, candidate, miss.start, probeLimit, probe, miss.mask, miss.mode, miss.group))
+            return false;
+    }
 
-    const float distance = miss.start + (miss.limit - miss.start) * probe.fraction;
+    const float distance = miss.start + (probeLimit - miss.start) * probe.fraction;
     const Contact current{candidate.origin + candidate.direction * distance, probe.normal};
     reason = "surface changed";
     if (!grapple::SameSurface(expected, current, frame.retained.kind == TargetKind::Objects))
@@ -964,7 +982,7 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
     if (frame.retained.physicsBody && !CapturePhysicsAnchor(probe, current, physics))
         return false;
     contact = current;
-    fraction = probe.fraction;
+    fraction = (distance - miss.start) / (miss.limit - miss.start);
     return true;
 }
 
@@ -1089,15 +1107,23 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         return normal;
 
     const auto origin = Origin(owner, device);
+    const auto now = GetTickCount64();
+    static ULONGLONG nextRetentionLog{};
+    const auto logRetention = [&] {
+        if (!logging || now < nextRetentionLog)
+            return false;
+        nextRetentionLog = now + 500;
+        return true;
+    };
     const auto clear = [&](const char* reason, bool miss = false) {
-        if (frame.snapped && logging)
+        if (frame.snapped && logRetention())
         {
             char message[144];
             std::snprintf(message, sizeof(message), "Released the retained grapple target (%s). Stock mode %u.", reason, normal);
             Log(message);
         }
         frame.snapped = false;
-        Publish(miss && clickOnMiss ? Shot{owner, device, {}, GetTickCount64(), frame.focus, {}, {}, origin} : Shot{});
+        Publish(miss && clickOnMiss ? Shot{owner, device, {}, now, frame.focus, {}, {}, origin} : Shot{});
     };
     if (!(origin == frame.origin))
     {
@@ -1120,7 +1146,6 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         return normal;
     }
 
-    const auto now = GetTickCount64();
     const auto* sensor = frame.sensor;
     const float fraction = Read<float>(sensor, 0x18);
     const auto centre = Read<Point>(sensor, kAimPoint);
@@ -1152,7 +1177,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             anchor.contact = moving ? transform.Local(contact) : contact;
             const auto hud = ProjectGrappleIcon(contact.point, frame.retained.color, now, frame.focus);
             Publish({owner, device, anchor, now, frame.focus, hud, physics, origin});
-            if (!frame.snapped)
+            if (!frame.snapped && logRetention())
             {
                 const char* margin = frame.speedSquared >= 9.0f ? "fast movement" :
                                      frame.look.QuickTurn(now) ? "flick" : "general";
@@ -1302,6 +1327,21 @@ void __cdecl PositionGrappleSprite(BYTE* lua, int available)
     pushBoolean(lua, available);
 }
 
+void* GrappleEvents()
+{
+    __try
+    {
+        const auto* sound = Read<const void*>(image, 0xea2b38);
+        if (sound && Read<const void*>(sound) == image + 0xb09e1c)
+            return Read<void*>(sound, 0xd0);
+    }
+    __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION || GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+        ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+    }
+    return nullptr;
+}
+
 void PlayQueuedClick(DWORD focus)
 {
     const auto request = queuedClick.exchange(0);
@@ -1309,7 +1349,7 @@ void PlayQueuedClick(DWORD focus)
         GetTickCount() - static_cast<DWORD>(request) > 150)
         return;
     const jc2::HandlerScope handler("GrappleAimAssist::PlayQueuedClick");
-    if (!grapple::PlayMiss(jc2::AudioSystem(image), audioArchive, Log))
+    if (!grapple::PlayMiss(GrappleEvents(), audioArchive, Log))
         Log("Could not play the missed grapple effects through JC2.");
 }
 
@@ -1804,24 +1844,12 @@ bool CheckAvailability()
     const bool inProgress = availability.InProgress(now);
     const bool recovering = availability.Recovering(now);
     const bool clearPending = !inProgress && pending.action;
-    const bool denied = availability.confirmed && !availability.allowed;
     ReleaseSRWLockShared(&shotLock);
     if (ready)
         return true;
-    if (inProgress || recovering)
-    {
-        if (frame.owner || hudSnagged.load() || clearPending)
-            ResetAim(inProgress);
-        return false;
-    }
-    if (gameplayHooks && !queuedClick.load() && !resetBeforeRearming)
-    {
-        Log(denied ? "JC2 declined grapple availability." : "No current grapple availability for Rico.");
-        SuspendGameplayHooks(true);
-        ResetAim();
-        if (!gameplayHooks)
-            rearmAfter = 0;
-    }
+    // Native availability can change between frames. Each hook already checks its local shot or aim state.
+    if (frame.owner || hudSnagged.load() || (clearPending && (inProgress || recovering || !queuedClick.load())))
+        ResetAim(inProgress);
     return false;
 }
 
@@ -2046,7 +2074,11 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
         return;
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
-    rangeMultiplier = grapple::RangeMultiplier(GetPrivateProfileIntW(L"GrappleAimAssist", L"RangeMultiplier", 1, ini));
+    wchar_t value[32];
+    GetPrivateProfileStringW(L"GrappleAimAssist", L"RangeMultiplier", L"1.5", value, ARRAYSIZE(value), ini);
+    wchar_t* separator{};
+    const auto range = std::wcstof(value, &separator);
+    rangeMultiplier = *separator == L'\0' ? grapple::RangeMultiplier(range) : 1.0f;
     clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0;
     stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 1, ini) != 0;
     if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
@@ -2054,7 +2086,6 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;
     if (logging)
         DeleteFileW(logPath);
-    wchar_t value[32];
     const auto scale = [&](const wchar_t* key, bool canTurnOff) {
         GetPrivateProfileStringW(L"GrappleAimAssist", key, L"Normal", value, ARRAYSIZE(value), ini);
         if (_wcsicmp(value, L"Half") == 0)

@@ -12,29 +12,40 @@ int main()
         hold.Ready(&other, 600) || hold.Ready(&other, 1000))
         return 14;
     StepPath path{};
-    const auto ledge = [&](float height, float slope, int block) {
-        int probe = 0;
-        return ClearLedge({}, {0, 0, -1}, [&](Ray ray, float distance, Contact& hit) {
-            ++probe;
-            if (probe == 1)
-                hit = {{0, 0.4f, 0.5f}, {0, 0, -1}};
-            else if (ray.direction.y == -1)
-            {
-                if (ray.origin.z < 1.0f || probe == block || ray.origin.y - distance > height)
-                    return false;
-                hit = {{0, height, ray.origin.z}, {0, slope, 0}};
-            }
+    LedgeProbe ledgeProbe;
+    const auto ledge = [&](float wallZ, float roofY, float slope, float roofStart, bool narrow, bool overhang,
+                           float parapet = 0.0f) {
+        return ClearLedge({}, {0, 0, wallZ}, {0, 0, -1}, [&](Ray ray, float distance, Contact& hit) {
+            if (ray.direction.y < 0 && ray.origin.z > roofStart && ray.origin.y - distance <= roofY &&
+                (!narrow || ray.origin.x == 0.0f))
+                hit = {{ray.origin.x, roofY, ray.origin.z}, {0, slope, 0}};
+            else if (overhang && ray.direction.y > 0)
+                hit = {ray.origin + ray.direction * 0.1f, {0, -1, 0}};
+            else if (ray.direction.z > 0 && ray.origin.y < parapet &&
+                     ray.origin.z < wallZ && ray.origin.z + distance > wallZ)
+                hit = {{ray.origin.x, ray.origin.y, wallZ}, {0, 0, -1}};
             else
-                return probe == block;
+                return false;
             return true;
-        }, path);
+        }, path, ledgeProbe);
     };
-    if (!ledge(1.2f, 1, 0) || ledge(2, 1, 0) || ledge(1, 0.5f, 0) || ledge(1, 1, 3) ||
-        ledge(1, 1, 4) || ledge(1, 1, 5) || ledge(1, 1, 11) || ledge(1, 1, 16))
+    if (!ledge(0.5f, 1.2f, 1, 0.5f, false, false) || ledge(0.5f, 2.2f, 1, 0.5f, false, false) ||
+        ledge(0.5f, 1, 0.5f, 0.5f, false, false) || ledge(0.5f, 1, 1, 0.5f, true, false) ||
+        ledge(0.5f, 1, 1, 0.5f, false, true) || ledge(0.5f, 1, 1, 2.0f, false, false))
         return 15;
-    for (const float height : {0.45f, 1.2f, 1.75f})
+    for (const float wallZ : {-0.2f, 0.0f})
     {
-        if (!ledge(height, 1, 0))
+        for (const float roofY : {-0.5f, 0.0f, 1.75f})
+        {
+            Point velocity{};
+            if (!ledge(wallZ, roofY, 1, wallZ + 0.8f, false, false) || !path.Guide({}, velocity) ||
+                ledgeProbe.blockedBy || std::abs(path.landing.z - wallZ - 1.0f) > 0.001f)
+                return 21;
+        }
+    }
+    for (const float height : {0.45f, 1.2f, 1.75f, 2.1f})
+    {
+        if (!ledge(0.5f, height, 1, 0.5f, false, false))
             return 16;
         for (float dt : {1.0f / 20, 1.0f / 60, 1.0f / 144})
         {
@@ -53,10 +64,24 @@ int main()
     if (path.Guide({1, 0, 0}, command) || path.Guide({0, 0, -2}, command) ||
         path.Guide({0, 0, 2}, command) || path.Guide({0, -5, 0}, command))
         return 19;
+    if (ledge(0.0f, -0.38f, 1.0f, 0.55f, false, false, 2.3f) ||
+        !ledge(0.0f, -0.38f, 1.0f, 0.55f, false, false, 0.83f))
+        return 23;
+    Point feet{}, velocity{};
+    for (int frame = 0; frame < 51 && path.Guide(feet, velocity); ++frame)
+    {
+        if (velocity.z > 0 && feet.y < 0.83f)
+            return 24;
+        feet = feet + velocity * (1.0f / 60.0f);
+    }
+    if (feet.z < 0.55f)
+        return 25;
     const Ray camera{{0, 0, 0}, {0, 0, 1}};
     constexpr float cosine = 0.999657325f;
     Ray candidate{};
-    if (!RetentionRay(camera, {1, 0, 50}, 0, 100, cosine, candidate) || candidate.direction.x <= 0)
+    float probeLimit{};
+    if (!RetentionRay(camera, {1, 0, 50}, 0, 100, cosine, candidate, &probeLimit) ||
+        candidate.direction.x <= 0 || !(probeLimit > 50.25f && probeLimit < 50.27f))
         return 1;
     if (RetentionRay(camera, {2, 0, 50}, 0, 100, cosine, candidate) ||
         RetentionRay(camera, {0, 0, -50}, 0, 100, cosine, candidate) ||
@@ -109,7 +134,7 @@ int main()
     if (!SameSurface(original, {{0, 0, 50}, {0, 1, 0}}, true) ||
         SameSurface(original, {{0, 0, 49}, {0, 1, 0}}, true))
         return 13;
-    for (unsigned n = 0; n <= 11; ++n)
-        if (RangeMultiplier(n) != ((n == 2 || n == 3 || n == 5 || n == 10) ? n : 1))
+    for (float n = 0; n <= 11; n += 0.5f)
+        if (RangeMultiplier(n) != ((n == 1.5f || n == 2 || n == 3 || n == 5 || n == 10) ? n : 1.0f))
             return 12;
 }

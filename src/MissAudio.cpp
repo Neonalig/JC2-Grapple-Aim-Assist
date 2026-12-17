@@ -22,12 +22,9 @@ struct Layer
 
 // Stock FSB4 entries in weapons_common and parachute. Skip the encoder lead-in.
 constexpr Layer layers[]{
-    {"Dry_Fire.wav", 0x35df800, 9632, 1290336, 1824, 2736, 0, 130, 0.57f},
-    {"grappling_detatch_01.wav", 0x4b0c000, 2688, 491968, 3968, 1045, 18, 205, 0.29f},
-    {"Klick_04.wav", 0x35df800, 3516, 453504, 4192, 1094, 146, 115, 0.49f},
+    {"Dry_Fire.wav", 0x35df800, 9632, 1290336, 1824, 2736, 0, 88, 0.11f},
+    {"grappling_detatch_01.wav", 0x4b0c000, 2688, 491968, 3968, 4245, 10, 82, 0.17f},
 };
-
-constexpr float missGain = 0.5f;
 
 bool ReadAt(HANDLE file, DWORD offset, void* data, DWORD size)
 {
@@ -39,7 +36,7 @@ bool ReadAt(HANDLE file, DWORD offset, void* data, DWORD size)
 bool Load(const jc2::AudioV1& api, void* system, HANDLE archive, const Layer& layer, void** sound)
 {
     // Give FMOD a single-entry bank so it doesn't decompress every effect in both banks.
-    std::array<char, 128 + 4192> data{};
+    std::array<char, 128 + 3968> data{};
     if (layer.bytes > data.size() - 128 || !ReadAt(archive, layer.bank, data.data(), 48) ||
         std::memcmp(data.data(), "FSB4", 4) ||
         !ReadAt(archive, layer.bank + layer.header, data.data() + 48, 80) ||
@@ -55,7 +52,27 @@ bool Load(const jc2::AudioV1& api, void* system, HANDLE archive, const Layer& la
 
 using Voices = std::array<void*, std::size(layers)>;
 
-bool Schedule(const jc2::AudioV1& api, void* system, const Voices& sounds, Voices& channels, void (*log)(const char*))
+using Route = int(WINAPI*)(void*, void*);
+
+void* GrappleBus(void* events)
+{
+    using Find = int(WINAPI*)(void*, const char*, void**);
+    using Group = int(WINAPI*)(void*, void**);
+    const auto module = GetModuleHandleW(L"fmod_event.dll");
+    const auto category = reinterpret_cast<Find>(GetProcAddress(module, "_FMOD_EventSystem_GetCategory@12"));
+    const auto group = reinterpret_cast<Group>(GetProcAddress(module, "_FMOD_EventCategory_GetChannelGroup@8"));
+    void* entry{};
+    void* bus{};
+    if (!category || !group)
+        return nullptr;
+    if (category(events, "sfx/grappling_hook", &entry) || !entry)
+        if (category(events, "sfx", &entry))
+            return nullptr;
+    return entry && !group(entry, &bus) ? bus : nullptr;
+}
+
+bool Schedule(const jc2::AudioV1& api, void* system, void* bus, Route route,
+              const Voices& sounds, Voices& channels, void (*log)(const char*))
 {
     const auto failed = [&](int result, const char* operation) {
         if (!result)
@@ -74,7 +91,8 @@ bool Schedule(const jc2::AudioV1& api, void* system, const Voices& sounds, Voice
         auto& channel = channels[i];
         void* sample{};
         if (failed(api.subSound(sounds[i], 0, &sample), "subsound") || !sample ||
-            failed(api.playDry(system, sample, layers[i].gain * missGain, &channel), "dry playback") || !channel ||
+            failed(api.playDry(system, sample, layers[i].gain, &channel), "dry playback") || !channel ||
+            failed(route(channel, bus), "grapple bus routing") ||
             failed(api.setPosition(channel, layers[i].skipFrames, pcmFrames), "position"))
             return false;
     }
@@ -98,12 +116,15 @@ bool Schedule(const jc2::AudioV1& api, void* system, const Voices& sounds, Voice
 }
 }
 
-bool PlayMiss(void* system, const wchar_t* archive, void (*log)(const char*))
+bool PlayMiss(void* events, const wchar_t* archive, void (*log)(const char*))
 {
     static void* loadedSystem{};
     static Voices sounds{};
     const auto* provider = jc2::GetAudio();
-    if (!system || !provider)
+    auto* system = jc2::EventMixer(events);
+    auto* bus = system ? GrappleBus(events) : nullptr;
+    const auto route = reinterpret_cast<Route>(GetProcAddress(GetModuleHandleW(L"fmodex.dll"), "FMOD_Channel_SetChannelGroup"));
+    if (!bus || !route || !provider)
         return false;
     const auto& api = *provider;
     if (system != loadedSystem)
@@ -130,10 +151,10 @@ bool PlayMiss(void* system, const wchar_t* archive, void (*log)(const char*))
         // FMOD releases its samples with the system. Never touch handles from a previous system.
         sounds = loaded;
         loadedSystem = system;
-        log("Loaded all three missed grapple effects from JC2.");
+        log("Loaded the missed grapple effects from JC2.");
     }
     Voices channels{};
-    if (Schedule(api, system, sounds, channels, log))
+    if (Schedule(api, system, bus, route, sounds, channels, log))
         return true;
     for (auto* channel : channels)
         if (channel)
