@@ -9,7 +9,7 @@
 #include "JC2Callbacks.h"
 
 #include <Windows.h>
-#include <TlHelp32.h>
+#include "JC2GameplayPatches.h"
 
 #include <array>
 #include <atomic>
@@ -1595,15 +1595,8 @@ __declspec(naked) void UpperBodyPoint()
 #undef RESTORE_AIM_STATE
 #undef SAVE_AIM_STATE
 
-struct Patch
-{
-    DWORD va;
-    const void* redirect;
-    BYTE opcode;
-    std::array<BYTE, 6> expected;
-    unsigned size;
-    DWORD protection{};
-};
+using jc2::Patch;
+using jc2::HookTiming;
 
 DWORD Relative(const void* from, const void* target)
 {
@@ -1612,9 +1605,7 @@ DWORD Relative(const void* from, const void* target)
 
 std::array<BYTE, 6> Replacement(const Patch& patch)
 {
-    std::array<BYTE, 6> bytes{patch.opcode, 0, 0, 0, 0, 0x90};
-    Write(bytes.data(), 1, Relative(Address(patch.va), patch.redirect));
-    return bytes;
+    return jc2::Replacement(image, patch);
 }
 
 Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
@@ -1624,127 +1615,11 @@ Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
     return patch;
 }
 
-struct HookTiming
-{
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point previous = Clock::now();
-    double snapshot{}, enumerate{}, pause{}, contexts{}, write{}, resume{};
-    size_t threads{};
-
-    double Lap()
-    {
-        const auto now = Clock::now();
-        const std::chrono::duration<double, std::milli> elapsed = now - previous;
-        previous = now;
-        return elapsed.count();
-    }
-};
-
 template<size_t Count>
 bool WriteGameplayPatches(Patch (&patches)[Count], bool enable, HookTiming& timing)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::WriteGameplayPatches");
-    const DWORD process = GetCurrentProcessId();
-    const DWORD currentThread = GetCurrentThreadId();
-    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    timing.snapshot = timing.Lap();
-    if (snapshot == INVALID_HANDLE_VALUE)
-        return false;
-
-    std::vector<HANDLE> threads;
-    THREADENTRY32 entry{};
-    entry.dwSize = sizeof(entry);
-    bool ready = Thread32First(snapshot, &entry) != FALSE;
-    if (ready)
-    {
-        do
-        {
-            if (entry.th32OwnerProcessID != process || entry.th32ThreadID == currentThread)
-                continue;
-            const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | SYNCHRONIZE, FALSE, entry.th32ThreadID);
-            if (thread)
-                threads.push_back(thread);
-            else if (GetLastError() != ERROR_INVALID_PARAMETER)
-                ready = false;
-        } while (ready && Thread32Next(snapshot, &entry));
-    }
-    CloseHandle(snapshot);
-    timing.threads = threads.size();
-    timing.enumerate = timing.Lap();
-
-    // A physics or render worker must never fetch an instruction while its bytes are being restored.
-    std::vector<HANDLE> paused;
-    paused.reserve(threads.size());
-    for (const auto thread : threads)
-    {
-        if (!ready)
-            break;
-        if (SuspendThread(thread) == DWORD(-1))
-        {
-            if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0)
-                continue;
-            ready = false;
-            break;
-        }
-        paused.push_back(thread);
-    }
-    timing.pause = timing.Lap();
-    for (const auto thread : paused)
-    {
-        if (!ready)
-            break;
-        CONTEXT context{};
-        context.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(thread, &context))
-        {
-            ready = false;
-            break;
-        }
-        for (const auto& patch : patches)
-        {
-            const auto site = reinterpret_cast<DWORD>(Address(patch.va));
-            if (patch.redirect && context.Eip >= site && context.Eip - site < patch.size)
-            {
-                ready = false;
-                break;
-            }
-        }
-    }
-
-    timing.contexts = timing.Lap();
-    if (ready)
-    {
-        for (const auto& patch : patches)
-        {
-            if (!patch.redirect)
-                continue;
-            const auto before = enable ? patch.expected : Replacement(patch);
-            if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
-            {
-                ready = false;
-                break;
-            }
-        }
-    }
-    if (ready)
-    {
-        for (const auto& patch : patches)
-        {
-            if (patch.redirect)
-            {
-                const auto bytes = enable ? Replacement(patch) : patch.expected;
-                std::memcpy(Address(patch.va), bytes.data(), patch.size);
-                FlushInstructionCache(GetCurrentProcess(), Address(patch.va), patch.size);
-            }
-        }
-    }
-    timing.write = timing.Lap();
-    for (auto thread = paused.rbegin(); thread != paused.rend(); ++thread)
-        ResumeThread(*thread);
-    for (const auto thread : threads)
-        CloseHandle(thread);
-    timing.resume = timing.Lap();
-    return ready;
+    return jc2::WriteGameplayPatches(image, patches, enable, timing);
 }
 
 auto& GameplayPatches()
@@ -1804,24 +1679,10 @@ bool SetGameplayHooks(bool enable, HookTiming* sample = nullptr)
     }
 
     const auto started = std::chrono::steady_clock::now();
-    DWORD unused{};
-    unsigned opened = 0;
-    for (; opened < ARRAYSIZE(patches); ++opened)
-    {
-        auto& patch = patches[opened];
-        if (patch.redirect && !VirtualProtect(Address(patch.va), patch.size, PAGE_EXECUTE_READWRITE, &patch.protection))
-            break;
-    }
     HookTiming timing;
-    const bool ready = opened == ARRAYSIZE(patches) && WriteGameplayPatches(patches, enable, timing);
+    const bool ready = WriteGameplayPatches(patches, enable, timing);
     if (sample)
         *sample = timing;
-    while (opened)
-    {
-        const auto& patch = patches[--opened];
-        if (patch.redirect)
-            VirtualProtect(Address(patch.va), patch.size, patch.protection, &unused);
-    }
     if (logging)
     {
         char message[320];
