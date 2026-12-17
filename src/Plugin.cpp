@@ -4,7 +4,7 @@
 #include "JC2Grapple.h"
 #include "JC2Gameplay.h"
 #include "JC2Workers.h"
-#include "JC2Window.h"
+#include "JC2Startup.h"
 #include "JC2Logging.h"
 #include "JC2Callbacks.h"
 
@@ -1860,6 +1860,7 @@ bool AttachFireCallbacks()
 
 HWND gameplayWindow;
 bool gameplayHooks;
+std::atomic<bool> heldByScheduler{true};
 bool resetBeforeRearming;
 ULONGLONG rearmAfter;
 unsigned rearmAttempts;
@@ -1886,6 +1887,29 @@ void SuspendGameplayHooks(bool menu = false)
         Sleep(0);
     }
     Log("Could not restore stock grapple instructions during a transition.");
+}
+
+bool PauseAssist()
+{
+    heldByScheduler = true;
+    StopStep();
+    SuspendGameplayHooks(true);
+    ResetAim();
+    return !gameplayHooks;
+}
+
+bool ResumeAssist()
+{
+    // Let the native controller run once before testing availability.
+    heldByScheduler = false;
+    return true;
+}
+
+bool StartAssist()
+{
+    if (!jc2::WatchGameplay("GrappleAimAssist", PauseAssist, ResumeAssist, logging ? logPath : nullptr))
+        return false;
+    return ResumeAssist();
 }
 
 bool CheckGameplay(const jc2::GameplayState& state)
@@ -1973,7 +1997,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     const auto next = nextPlayerAim.load();
     const DWORD thread = GetCurrentThreadId();
     const DWORD attachedThread = gameplayThread.load();
-    if (attachedThread && attachedThread != thread)
+    if (heldByScheduler || (attachedThread && attachedThread != thread))
     {
         next(controller);
         return;
@@ -1990,6 +2014,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         }
     }
     next(controller);
+    if (heldByScheduler)
+        return;
 
     const auto* owner = LocalPlayer();
     if (owner && Read<const BYTE*>(controller, 0x40) != owner)
@@ -2198,9 +2224,10 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     }
     const auto schedule = jc2::WorkerScheduler();
     if (!jc2::GetAudio() || !schedule || !jc2::WatchWindow("GrappleAimAssist::WatchGameplayWindow", WatchGameplayWindow, 25) ||
-        !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50))
+        !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50) ||
+        !jc2::QueueStartup("GrappleAimAssist::Install", StartAssist, logging ? logPath : nullptr))
     {
-        Log("Grapple Aim Assist requires Asset Composition 0.7.12 or later.");
+        Log("Grapple Aim Assist requires Asset Composition 0.7.18 or later.");
         return;
     }
     Log("Grapple Aim Assist is waiting for the live player controller.");

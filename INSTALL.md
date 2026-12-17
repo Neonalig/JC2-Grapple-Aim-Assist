@@ -1,6 +1,6 @@
 # Install
 
-Requires Asset Composition 0.7.12 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Asset Composition 0.7.18 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
@@ -36,6 +36,8 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 9. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
 10. Enable Diagnostic Logging. Close the parachute, tap Grapple at a reachable surface and retry during freefall. Open and close the chute and retry. Check the log for Grapple input lines through the fall. Phase 8 means input was unavailable. Save the log before restarting.
+
+Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
 

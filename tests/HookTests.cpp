@@ -303,6 +303,9 @@ bool TestPatchRestore()
         resetBeforeRearming = true;
         rearmAfter = 0;
         passed = passed && gameplayHooks && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks;
+        gameplayHooks = SetGameplayHooks(true);
+        passed = passed && gameplayHooks && PauseAssist() && heldByScheduler && !gameplayHooks &&
+                 !fireEnabled && ResumeAssist() && !heldByScheduler && !gameplayHooks;
         passed = passed && TestGrappleTrace() && TestAvailability(memory);
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
