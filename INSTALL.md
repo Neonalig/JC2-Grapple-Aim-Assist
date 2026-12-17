@@ -1,6 +1,6 @@
 # Install
 
-Requires Asset Composition 0.7.8 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Asset Composition 0.7.12 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
@@ -22,7 +22,7 @@ For isolation, set `HookMask=7` in the Grapple INI to leave the launch path unto
 
 Step Over is on by default. Set `StepOver=0` for manual wall jumps. Grapple just below a flat roof and hold Move Forward. Rico should release the wire, rise and land on the roof. Repeat lower on a tall wall, under an overhang and on a vehicle. Rico should stay attached. Test a second grapple while holding forward. Pull back or deploy the parachute during a jump to cancel the assist. Save the Step Over log lines if a jump misses.
 
-Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Fire again while hanging on the wall. Repeat on foot.
+Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return and reacquire the target. Change display mode and check that assist resumes. Fire again while hanging on the wall. Repeat on foot.
 
 1. Chain at least six grapples, including short taps on nearby buildings. With Asset Composition's Frame Profiler enabled, press F10 before and after the run. Filter by GrappleAimAssist. Check for repeated RemoveHooks and InstallHooks calls after landing.
 2. Aim at the roof edge of a distant building. Slowly move into the sky and stop just past the edge. The spinning grapple icon should stay at the roof. Tap Grapple and check that the hook lands there.

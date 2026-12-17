@@ -4,11 +4,11 @@
 #include "JC2Grapple.h"
 #include "JC2Gameplay.h"
 #include "JC2Workers.h"
+#include "JC2Window.h"
 #include "JC2Logging.h"
 #include "JC2Callbacks.h"
 
 #include <Windows.h>
-#include <CommCtrl.h>
 #include <TlHelp32.h>
 
 #include <array>
@@ -634,12 +634,12 @@ bool ActiveFocus(DWORD focus)
     return !(focus & 1) && focus == focusEpoch.load() && InForeground();
 }
 
-bool WatchFocus()
+void WatchFocus(bool foreground)
 {
     static ULONGLONG foregroundSince{};
-    static DWORD focus = focusEpoch.load();
+    auto focus = focusEpoch.load();
     const auto now = GetTickCount64();
-    if (!InForeground())
+    if (!foreground)
     {
         foregroundSince = 0;
         if (!(focus & 1))
@@ -659,7 +659,6 @@ bool WatchFocus()
         focusEpoch.store(++focus);
         Log("Game window focus stabilized.");
     }
-    return true;
 }
 
 Sensor ProbeSensor(Contact contact, float fraction, const SensorTarget* target = nullptr)
@@ -1860,7 +1859,6 @@ bool AttachFireCallbacks()
 }
 
 HWND gameplayWindow;
-UINT_PTR gameplayTimer;
 bool gameplayHooks;
 bool resetBeforeRearming;
 ULONGLONG rearmAfter;
@@ -1948,27 +1946,25 @@ bool WindowTransition(UINT message, WPARAM state)
            message == WM_KILLFOCUS || message == WM_SIZE || message == WM_DISPLAYCHANGE || message == WM_NCDESTROY;
 }
 
-LRESULT CALLBACK GameplayWindowProc(HWND window, UINT message, WPARAM state, LPARAM data, UINT_PTR id, DWORD_PTR)
+bool __cdecl WatchGameplayWindow(const MSG* message)
 {
-    const jc2::HandlerScope handler("GrappleAimAssist::GameplayWindowProc");
     // The controller can stop ticking while the PDA owns input.
-    if (message == WM_TIMER && gameplayTimer && state == gameplayTimer)
+    if (!message)
     {
-        if (gameplayHooks && CheckGameplay(jc2::ReadGameplayState(image)))
+        WatchFocus(InForeground());
+        if (OnGameplayThread() && gameplayWindow && gameplayHooks && CheckGameplay(jc2::ReadGameplayState(image)))
             CheckAvailability();
-        return 0;
+        return true;
     }
-    if (WindowTransition(message, state))
-        SuspendGameplayHooks();
-    if (message == WM_NCDESTROY)
-    {
-        if (gameplayTimer)
-            KillTimer(window, gameplayTimer);
-        gameplayTimer = 0;
-        RemoveWindowSubclass(window, &GameplayWindowProc, id);
+    if (!OnGameplayThread() || !gameplayWindow || message->hwnd != gameplayWindow ||
+        !WindowTransition(message->message, message->wParam))
+        return true;
+    WatchFocus(false);
+    StopStep();
+    SuspendGameplayHooks();
+    if (message->message == WM_NCDESTROY)
         gameplayWindow = nullptr;
-    }
-    return DefSubclassProc(window, message, state, data);
+    return true;
 }
 
 void __fastcall AfterPlayerAim(void* controller, void*)
@@ -2018,14 +2014,10 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     {
         const HWND foreground = GetForegroundWindow();
         const HWND window = foreground ? GetAncestor(foreground, GA_ROOT) : nullptr;
-        if (!window || GetWindowThreadProcessId(window, nullptr) != thread ||
-            !SetWindowSubclass(window, &GameplayWindowProc, 1, 0))
+        if (!window || GetWindowThreadProcessId(window, nullptr) != thread)
             return;
         gameplayThread.store(thread);
         gameplayWindow = window;
-        gameplayTimer = SetTimer(window, reinterpret_cast<UINT_PTR>(&gameplayTimer), 25, nullptr);
-        if (!gameplayTimer)
-            Log("Menu state timer unavailable. Using controller updates only.");
     }
     if (!OnGameplayThread())
         return;
@@ -2205,10 +2197,10 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     }
     const auto schedule = jc2::WorkerScheduler();
-    if (!jc2::GetAudio() || !schedule || !schedule("GrappleAimAssist::WatchFocus", WatchFocus, 25) ||
+    if (!jc2::GetAudio() || !schedule || !jc2::WatchWindow("GrappleAimAssist::WatchGameplayWindow", WatchGameplayWindow, 25) ||
         !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50))
     {
-        Log("Grapple Aim Assist requires Asset Composition 0.7.8 or later.");
+        Log("Grapple Aim Assist requires Asset Composition 0.7.12 or later.");
         return;
     }
     Log("Grapple Aim Assist is waiting for the live player controller.");

@@ -262,6 +262,8 @@ bool TestPatchRestore()
         Write(hud, 0x1A0, 15u);
         Write(clock, 0x18, 0.016f);
         passed = passed && jc2::ReadGameplayState(image).Active();
+        gameplayThread = GetCurrentThreadId();
+        gameplayWindow = reinterpret_cast<HWND>(memory);
         for (unsigned scenario = 0; scenario < 4; ++scenario)
         {
             resetBeforeRearming = false;
@@ -276,7 +278,7 @@ bool TestPatchRestore()
             Write(hud, 0x1A4, scenario == 1 ? 2u : 4u);
             Write(input, 0x164, scenario == 2 ? 3u : 0u);
             clock[8] = scenario == 3;
-            passed = passed && !CheckGameplay(jc2::ReadGameplayState(image)) && !gameplayHooks &&
+            passed = passed && WatchGameplayWindow(nullptr) && !gameplayHooks &&
                      !fireEnabled && !queuedClick && !hudSnagged && *Address(0x61d71f) == 0x8b;
             Write(hud, 0x1A0, 15u);
             Write(hud, 0x1A4, 4u);
@@ -284,6 +286,19 @@ bool TestPatchRestore()
             clock[8] = 0;
             passed = passed && CheckGameplay(jc2::ReadGameplayState(image));
         }
+        focusEpoch = 2;
+        gameplayHooks = SetGameplayHooks(true);
+        MSG transition{reinterpret_cast<HWND>(hud), WM_NCDESTROY};
+        passed = passed && WatchGameplayWindow(&transition) && gameplayWindow && gameplayHooks;
+        transition.hwnd = gameplayWindow;
+        transition.message = WM_KEYDOWN;
+        passed = passed && WatchGameplayWindow(&transition) && gameplayHooks && focusEpoch == 2;
+        transition.message = WM_DISPLAYCHANGE;
+        passed = passed && WatchGameplayWindow(&transition) && !gameplayHooks && focusEpoch == 3 &&
+                 *Address(0x61d71f) == 0x8b;
+        transition.message = WM_NCDESTROY;
+        passed = passed && WatchGameplayWindow(&transition) && !gameplayWindow && WatchGameplayWindow(nullptr);
+        gameplayThread = 0;
         gameplayHooks = SetGameplayHooks(true);
         resetBeforeRearming = true;
         rearmAfter = 0;
