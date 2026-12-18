@@ -266,7 +266,7 @@ inline bool SameSurface(Contact previous, Contact current, bool sameObject = fal
 
 inline float RangeMultiplier(float value)
 {
-    return value == 1.5f || value == 2 || value == 3 || value == 5 || value == 10 ? value : 1.0f;
+    return value >= 1 && value <= 10 ? value : 1.0f;
 }
 
 inline bool PreferRetained(unsigned mode)

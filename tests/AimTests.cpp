@@ -135,6 +135,6 @@ int main()
         SameSurface(original, {{0, 0, 49}, {0, 1, 0}}, true))
         return 13;
     for (float n = 0; n <= 11; n += 0.5f)
-        if (RangeMultiplier(n) != ((n == 1.5f || n == 2 || n == 3 || n == 5 || n == 10) ? n : 1.0f))
+        if (RangeMultiplier(n) != ((n >= 1 && n <= 10) ? n : 1.0f))
             return 12;
 }
