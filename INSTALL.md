@@ -8,7 +8,7 @@ Requires Asset Composition 0.9.2 or later, Just Cause 2 for Steam, Win32 executa
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
 3. Start the game.
 
-Change the options in the in-game Mods menu or edit an existing legacy `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category. `Enabled=0` disables the assist.
+Change the options in the in-game Mods menu or edit an existing legacy `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category.
 
 Set `RangeMultiplier` to `1`, `1.5` (default), `2`, `3`, `5` or `10`. Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
 
@@ -17,8 +17,6 @@ Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2Grapple
 ## Black Market Test
 
 In Asset Composition, choose Keep Multiple under Crash Dumps. Load a save and call the Black Market. Leave without placing an order. Open and close the PDA, grapple once, wait two seconds after release and call the Black Market again. Repeat after placing an order. Check that aim assist resumes after each menu. Check the preview log for JC2's grapple availability, restoration of stock grapple instructions and rearming. Test cancelling the beacon, returning from the shop and firing while falling. If JC2 closes, save both logs and the latest dumps before restarting.
-
-For isolation, set `HookMask=7` in the Grapple INI to leave the launch path untouched. Test the same save. Use `HookMask=0` to test only the controller and focus checks. Restore `HookMask=15` for normal play. Partial masks are for testing only.
 
 ## Gameplay Checks
 

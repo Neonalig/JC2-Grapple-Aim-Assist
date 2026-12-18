@@ -175,7 +175,6 @@ std::atomic<PlayerAim> nextPlayerAim{};
 std::atomic<DWORD> focusEpoch{1};
 std::atomic<bool> hudSnagged{};
 std::atomic<DWORD> gameplayThread{};
-unsigned hookMask = 15;
 std::atomic<bool> fireEnabled{};
 bool logging;
 bool clickOnMiss;
@@ -1695,20 +1694,9 @@ auto& GameplayPatches()
 bool SetGameplayHooks(bool enable, HookTiming* sample = nullptr)
 {
     const jc2::HandlerScope handler(enable ? "GrappleAimAssist::InstallHooks" : "GrappleAimAssist::RemoveHooks");
-    if (!hookMask)
-        return true;
-    using Hook = const void*;
     auto& patches = GameplayPatches();
     for (auto& patch : patches)
     {
-        const unsigned group = patch.redirect == reinterpret_cast<Hook>(&ObserveAim) || patch.redirect == reinterpret_cast<Hook>(&CaptureRay) ? 1 :
-                               patch.redirect == reinterpret_cast<Hook>(&ShowGrappleReticle) || patch.redirect == reinterpret_cast<Hook>(&ReticleLoad) ? 2 :
-                               patch.redirect == reinterpret_cast<Hook>(&PositionGrappleSprite) ? 4 : 8;
-        if (!(hookMask & group))
-        {
-            patch.redirect = nullptr;
-            continue;
-        }
         const auto before = enable ? patch.expected : Replacement(patch);
         if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
         {
@@ -1913,7 +1901,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     const auto* device = PlayerDevice(owner);
     const auto focus = focusEpoch.load();
     const auto state = jc2::ReadGameplayState(image);
-    if (!hookMask || !device || !ActiveFocus(focus) || !state.Interactive())
+    if (!device || !ActiveFocus(focus) || !state.Interactive())
     {
         StopStep();
         TrackPlayer(nullptr, nullptr);
@@ -1951,7 +1939,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         Log("Waiting for JC2 to allow a grapple for Rico.");
     }
     TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
-    if (stepOver && hookMask == 15)
+    if (stepOver)
         TryStepOver(owner, device);
     if (logging)
         TraceGrapple(owner, device, gameplayHooks);
@@ -1966,12 +1954,12 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         ResetAim();
         resetBeforeRearming = false;
     }
-    if ((!(hookMask & 8) || AttachFireCallbacks()) && SetGameplayHooks(true))
+    if (AttachFireCallbacks() && SetGameplayHooks(true))
     {
         gameplayHooks = true;
-        fireEnabled.store((hookMask & 8) != 0);
+        fireEnabled.store(true);
         char message[96];
-        std::snprintf(message, sizeof(message), "JC2 allowed grapple. Grapple Aim Assist armed on thread %lu, hook mask %u.", thread, hookMask);
+        std::snprintf(message, sizeof(message), "JC2 allowed grapple. Grapple Aim Assist armed on thread %lu.", thread);
         Log(message);
     }
     else
@@ -2071,8 +2059,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0)
         return;
     wchar_t ini[MAX_PATH];
-    if (!jc2::GameSettingsPath(ini, "jc2.grapple-aim-assist", L"JC2GrappleAimAssist.ini") ||
-        GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
+    if (!jc2::GameSettingsPath(ini, "jc2.grapple-aim-assist", L"JC2GrappleAimAssist.ini"))
         return;
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
     wchar_t value[32];
@@ -2084,7 +2071,6 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 1, ini) != 0;
     if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         clickOnMiss = false;
-    hookMask = GetPrivateProfileIntW(L"GrappleAimAssist", L"HookMask", 15, ini) & 15;
     if (logging)
         DeleteFileW(logPath);
     const auto scale = [&](const wchar_t* key, bool canTurnOff) {
