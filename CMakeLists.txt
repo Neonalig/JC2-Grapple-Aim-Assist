@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(JC2GrappleAimAssist VERSION 0.2.7 LANGUAGES CXX)
+project(JC2GrappleAimAssist VERSION 0.2.12 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(FATAL_ERROR "Build with MSVC for Win32.")
@@ -16,8 +16,6 @@ target_compile_definitions(JC2GrappleAimAssist PRIVATE WIN32_LEAN_AND_MEAN NOMIN
 target_link_options(JC2GrappleAimAssist PRIVATE "/PDBALTPATH:JC2GrappleAimAssist.pdb")
 set_target_properties(JC2GrappleAimAssist PROPERTIES SUFFIX ".asi")
 install(TARGETS JC2GrappleAimAssist LIBRARY DESTINATION .)
-install(FILES JC2GrappleAimAssist.ini DESTINATION .)
-install(FILES INSTALL.md DESTINATION . RENAME JC2GrappleAimAssist-Install.md)
 install(FILES LICENSE DESTINATION . RENAME JC2GrappleAimAssist-License.txt)
 
 include(CTest)
@@ -38,3 +36,6 @@ if(BUILD_TESTING)
             "${JC2_AUDIO_TEST_DIR}/fmodex.dll" "${JC2_AUDIO_TEST_DIR}/archives_win32/pc0.arc")
     endif()
 endif()
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/../Asset Composition/sdk/JC2Settings.cmake")
+jc2_install_settings("${CMAKE_CURRENT_SOURCE_DIR}/jc2.grapple-aim-assist.jc2settings.json")

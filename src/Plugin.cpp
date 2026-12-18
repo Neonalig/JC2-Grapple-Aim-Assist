@@ -1,3 +1,4 @@
+#include "JC2Settings.h"
 #include "Aim.h"
 #include "MissAudio.h"
 #include "JC2Audio.h"
@@ -2070,7 +2071,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0)
         return;
     wchar_t ini[MAX_PATH];
-    if (swprintf_s(ini, L"%lsJC2GrappleAimAssist.ini", path) < 0 ||
+    if (!jc2::GameSettingsPath(ini, "jc2.grapple-aim-assist", L"JC2GrappleAimAssist.ini") ||
         GetPrivateProfileIntW(L"GrappleAimAssist", L"Enabled", 1, ini) == 0)
         return;
     logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
