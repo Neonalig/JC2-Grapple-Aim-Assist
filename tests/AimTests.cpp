@@ -144,4 +144,24 @@ int main()
         RetentionRay({{0, 0, 0}, {0, 0, 1}}, {0, 0, 115}, 4, 100, 0.99f, extended) ||
         !RetentionRay({{0, 0, 0}, {0, 0, 1}}, {0, 0, 115}, 4, GrappleReach(4, 100, 120), 0.99f, extended))
         return 15;
+
+    if (HomingTolerance(10, 0) != 0.75f || HomingTolerance(100, 0) != 3.0f || HomingTolerance(500, 2) != 6.0f)
+        return 26;
+    const Ray step{{0, 0, 0}, {0, 0, 1}};
+    Ray homing{};
+    float reach{}, lateral{};
+    if (!HomingRay(step, 120, {1, 0, 100}, 3, homing, reach, lateral) || std::abs(lateral - 1) > 0.001f ||
+        std::abs(reach * reach - 10001) > 0.1f || homing.direction.x <= 0 ||
+        HomingRay(step, 120, {5, 0, 100}, 3, homing, reach, lateral) || std::abs(lateral - 5) > 0.001f ||
+        !HomingRay({{0, 0, 98}, {0, 0, 1}}, 4.7f, {1, 0, 100}, 3, homing, reach, lateral) ||
+        !HomingRay({{0, 0, 102}, {0, 0, 1}}, 4.7f, {1, 0, 100}, 3, homing, reach, lateral) ||
+        HomingRay({{0, 0, 90}, {0, 0, 1}}, 4.7f, {1, 0, 100}, 3, homing, reach, lateral) ||
+        HomingRay({{0, 0, 106}, {0, 0, 1}}, 4.7f, {1, 0, 100}, 3, homing, reach, lateral))
+        return 27;
+    Ray near{{0, 0, 0}, {0, 0, 1}}, far{{0, 0, 0}, {0, 0, 1}};
+    const float nearFraction = StepFraction(near, 2, 4);
+    const float farFraction = StepFraction(far, 6, 4);
+    if (nearFraction != 0.5f || near.origin.z != 0 || farFraction != 0.5f ||
+        std::abs(far.origin.z + far.direction.z * 4 * farFraction - 6) > 0.001f)
+        return 28;
 }

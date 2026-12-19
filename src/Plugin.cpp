@@ -48,6 +48,8 @@ constexpr DWORD kAimColor = 0xa8;
 constexpr DWORD kCharacterAim = 0xa34;
 constexpr DWORD kFireStartSlot = 0xec3aec;
 constexpr DWORD kFireUpdateSlot = 0xec3af0;
+constexpr DWORD kGrapplingHook = 0xeba84c;
+constexpr DWORD kHookCollision = 0x6e4146;
 
 struct RayHit
 {
@@ -179,6 +181,16 @@ struct PendingShot
     ULONGLONG started{};
 };
 
+/// The retained shot whose hook is steered onto its point while in flight.
+struct Homing
+{
+    Shot shot{};
+    const void* hook{};
+    ULONGLONG until{};
+    float range{};
+    float closest{-1.0f};
+};
+
 BYTE* image;
 void* nextFireStart;
 void* nextFire;
@@ -202,6 +214,8 @@ LONG initialized;
 SRWLOCK shotLock = SRWLOCK_INIT;
 Shot published;
 PendingShot pending;
+Homing homing;
+std::atomic<bool> homingArmed{};
 thread_local AimFrame frame;
 thread_local const BYTE* reticleSensor;
 thread_local const BYTE* shotOwner;
@@ -1697,12 +1711,134 @@ void __fastcall ResolveGrapple(void* device, void*)
             : "The retained character or vehicle was unavailable. Using the world contact for the shot.";
     }
     shotResolved = true;
+    const auto range = jc2::PlayerGrappleRange(shotTarget->owner);
+    AcquireSRWLockExclusive(&shotLock);
+    homing = {*shotTarget, nullptr, GetTickCount64() + range.FlightTimeout(), range.live ? *range.live : range.base};
+    homingArmed.store(true);
+    ReleaseSRWLockExclusive(&shotLock);
     if (Logging())
     {
         char message[200];
         std::snprintf(message, sizeof(message), "%s Launch point (%.2f, %.2f, %.2f), action thread %lu.",
                       result, point.x, point.y, point.z, GetCurrentThreadId());
         Log(message);
+    }
+}
+
+/// Ends homing for hook and logs how its flight ended.
+void FinishHoming(const void* hook, const char* result, float offset)
+{
+    AcquireSRWLockExclusive(&shotLock);
+    const bool current = homingArmed.load() && homing.hook == hook;
+    const float distance = homing.shot.distance, range = homing.range;
+    if (current)
+    {
+        homing = {};
+        homingArmed.store(false);
+    }
+    ReleaseSRWLockExclusive(&shotLock);
+    if (current && Logging())
+    {
+        char message[200];
+        std::snprintf(message, sizeof(message), "Grapple hook %s %.2f m from the retained point. Shot %.1f m, range %.1f m.",
+                      result, offset, distance, range);
+        Log(message);
+    }
+}
+
+/// Logs and clears a homing shot whose hook never reached its point.
+/// <remarks>Gameplay thread only.</remarks>
+void ExpireHoming(ULONGLONG now)
+{
+    if (!homingArmed.load())
+        return;
+    AcquireSRWLockExclusive(&shotLock);
+    const bool expired = homingArmed.load() && now >= homing.until;
+    const auto ended = expired ? homing : Homing{};
+    if (expired)
+    {
+        homing = {};
+        homingArmed.store(false);
+    }
+    ReleaseSRWLockExclusive(&shotLock);
+    if (expired && Logging())
+    {
+        char message[200];
+        std::snprintf(message, sizeof(message),
+                      "Grapple hook missed the retained point. %s %.2f m, shot %.1f m, range %.1f m.",
+                      ended.hook ? "Closest pass" : "No hook flew toward it. Last offset", ended.closest,
+                      ended.shot.distance, ended.range);
+        Log(message);
+    }
+}
+
+/// Runs the grapple hook's collision cast and steers a hook passing beside a retained point onto it.
+/// <remarks>Replaces the cast in CGrapplingHook's collision step, which reads ray, length and hit back after the call.</remarks>
+bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float start, float limit, RayHit* hit,
+                         void* collector, int mask, int mode, unsigned group)
+{
+    const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
+    const bool result = cast(world, ray, start, limit, hit, collector, mask, mode, group);
+    if (!homingArmed.load() || Read<const BYTE*>(hook) != Address(kGrapplingHook))
+        return result;
+    const jc2::HandlerScope handler("GrappleAimAssist::HookCast");
+    AcquireSRWLockShared(&shotLock);
+    const bool active = homingArmed.load() && GetTickCount64() < homing.until && (!homing.hook || homing.hook == hook);
+    const auto anchor = active ? homing.shot.anchor : Anchor{};
+    const float distance = homing.shot.distance;
+    ReleaseSRWLockShared(&shotLock);
+    Contact target{};
+    if (!active || !WorldContact(anchor, target))
+        return result;
+
+    // JC2 adds the shooter's velocity to the hook for its first second, which carries it off the aim line.
+    const auto inherited = Read<Point>(hook, 0x94);
+    const float drift = std::sqrt(grapple::Dot(inherited, inherited)) * std::fmin(1.0f, Read<float>(hook, 0xa4));
+    const float tolerance = grapple::HomingTolerance(distance, drift);
+    Ray homingRay{};
+    float reach{}, lateral{};
+    const bool beside = grapple::HomingRay(*ray, limit, target.point, tolerance, homingRay, reach, lateral);
+    AcquireSRWLockExclusive(&shotLock);
+    const bool owned = homingArmed.load() && (homing.hook == hook || (!homing.hook && lateral <= tolerance));
+    if (owned)
+    {
+        homing.hook = hook;
+        if (homing.closest < 0 || lateral < homing.closest)
+            homing.closest = lateral;
+    }
+    else if (homingArmed.load() && !homing.hook)
+        homing.closest = lateral;
+    ReleaseSRWLockExclusive(&shotLock);
+    if (!owned)
+        return result;
+
+    if (hit->fraction >= 0.0f && hit->fraction < 1.0f)
+    {
+        const auto impact = ray->origin + ray->direction * (start + (limit - start) * hit->fraction);
+        const auto offset = impact - target.point;
+        FinishHoming(hook, "hit", std::sqrt(grapple::Dot(offset, offset)));
+        return result;
+    }
+    if (!beside)
+        return result;
+    const float homingLimit = reach + 2 * grapple::kRetainedSurfaceRadius;
+    if (!cast(world, &homingRay, start, homingLimit, hit, collector, mask, mode, group) ||
+        !(hit->fraction >= 0.0f && hit->fraction < 1.0f))
+        return result;
+    hit->fraction = grapple::StepFraction(homingRay, start + (homingLimit - start) * hit->fraction, limit);
+    *ray = homingRay;
+    FinishHoming(hook, "steered onto a surface after passing", lateral);
+    return true;
+}
+
+// Passes the hook in ESI to HookCast ahead of the native cast arguments.
+__declspec(naked) void HookCollision()
+{
+    __asm {
+        pop eax
+        push esi
+        push eax
+        jmp HookCast
     }
 }
 
@@ -1819,6 +1955,7 @@ auto& GameplayPatches()
         RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61e009, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61e197, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
+        RedirectCall(kHookCollision, kCastRay, reinterpret_cast<Hook>(&HookCollision)),
         {0x61d71f, reinterpret_cast<Hook>(&ShotLoadEdx), 0xe8, {0x8b, 0x96, 0x34, 0x0a, 0, 0}, 6},
         {0x61d771, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61d8a4, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
@@ -2086,6 +2223,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     next(controller);
     if (heldByScheduler)
         return;
+    ExpireHoming(GetTickCount64());
 
     const auto* owner = LocalPlayer();
     if (owner && Read<const BYTE*>(controller, 0x40) != owner)

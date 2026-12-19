@@ -283,4 +283,38 @@ inline bool PreferRetained(unsigned mode)
 {
     return mode == 0;
 }
+
+/// Returns how far a hook may pass beside a retained point and still be steered onto it.
+/// <remarks>distance is the shot length from Rico and drift the hook's inherited displacement, both in metres.</remarks>
+inline float HomingTolerance(float distance, float drift)
+{
+    return std::fmin(4.0f, std::fmax(0.75f, distance * 0.03f)) + drift;
+}
+
+/// Builds a ray from a hook's collision step to a retained point beside it.
+/// <remarks>direction is a unit vector and length the step length. Succeeds while the point lies within one step
+/// along the hook's path and within tolerance of it. lateral always receives the point's distance from the path.</remarks>
+inline bool HomingRay(Ray step, float length, Point target, float tolerance, Ray& homing, float& distance, float& lateral)
+{
+    const Point delta = target - step.origin;
+    const float along = Dot(delta, step.direction);
+    const float squared = Dot(delta, delta);
+    lateral = std::sqrt(std::fmax(0.0f, squared - along * along));
+    distance = std::sqrt(squared);
+    if (!(lateral <= tolerance && along >= -length && along <= length && distance > 0.0f))
+        return false;
+    homing = {step.origin, delta * (1.0f / distance)};
+    return true;
+}
+
+/// Expresses a hit distance along ray as a fraction of a fixed step length.
+/// <remarks>Moves the ray origin forward when the hit lies beyond the step, keeping origin + direction * length * fraction
+/// on the hit.</remarks>
+inline float StepFraction(Ray& ray, float hit, float length)
+{
+    if (hit < length)
+        return hit / length;
+    ray.origin = ray.origin + ray.direction * (hit - 0.5f * length);
+    return 0.5f;
+}
 }

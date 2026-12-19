@@ -40,6 +40,7 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 11. From the pause menu, set Grapple Range to 5 and resume. Check the log for "Applied saved settings" and that a distant roof is now reachable. Set it to 1 and check stock reach returns without a restart.
 12. Turn off Click on Miss, Step Over and Fixed Geometry from the pause menu and resume. Check empty-sky taps launch the hook, Move Forward no longer climbs a ledge and the icon no longer holds on walls. Turn them back on and check each returns.
 13. Turn Diagnostic Logging on mid-session and resume. Check `JC2GrappleAimAssist.log` gains new lines.
+14. With logging on, hold the icon on a distant roof edge 90 to 120 m away and fire. Repeat while standing, falling and under the parachute, and on a thin rail or pole. Each shot should attach. Check the log for a "Grapple hook hit" or "Grapple hook steered" line after each "retained aim" shot. Save the log if a line reads "Grapple hook missed the retained point".
 
 Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 

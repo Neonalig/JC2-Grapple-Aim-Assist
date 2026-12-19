@@ -4,7 +4,7 @@
 
 Requires Asset Composition 0.11.0 or later.
 
-Keep the grapple icon on geometry, destructibles and vehicles when the crosshair moves past their edges. A reachable target under the crosshair always takes priority. The hook follows the retained point as a target moves. Gun aim and the main crosshair use the stock aim point.
+Keep the grapple icon on geometry, destructibles and vehicles when the crosshair moves past their edges. A reachable target under the crosshair always takes priority. The hook follows the retained point as a target moves and steers onto it when the shot would pass just beside it. Gun aim and the main crosshair use the stock aim point.
 
 Aim assist works on foot and in the air for the first grapple shot, including shots at moving targets. Choose 1x, 1.5x (default), 2x, 3x, 5x or 10x range. Click on Miss plays a dry click instead of launching into empty space by default. The game handles second-anchor aiming.
 
