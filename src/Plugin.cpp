@@ -1108,6 +1108,33 @@ float RicoDistance(const BYTE* owner, Point point)
     return std::sqrt(grapple::Dot(delta, delta));
 }
 
+/// Returns the HUD colour the stock aim sensor gives a target: 1 character, 2 friendly or wrecked vehicle, 3 hostile vehicle.
+/// <remarks>Mirrors the target pass at 0x7a0b90, which runs only in sensor mode 2. Returns 0 for geometry and props.</remarks>
+unsigned StockTargetColor(const LiveTarget& live)
+{
+    if (!live.strong.object || Read<unsigned>(frame.sensor, 0xa0) != 2)
+        return 0;
+    if (!live.IsType(0x5265b0))
+        return live.IsType(0x56aec0) ? 1 : 0;
+    const auto* vehicle = live.strong.object;
+    if (0.0f >= Read<float>(vehicle, 0xe4) / Read<float>(vehicle, 0xe0))
+        return 2;
+    using Occupant = TargetLink*(__thiscall*)(const BYTE*, TargetLink*);
+    using Check = bool(__thiscall*)(const BYTE*);
+    using Release = void(__thiscall*)(TargetLink*);
+    using Faction = const void*(__thiscall*)(const BYTE*);
+    using Hostile = bool(__thiscall*)(const void*, const void*);
+    TargetLink link{};
+    const auto* occupant = reinterpret_cast<Occupant>(Address(0x5d9640))(vehicle - 4, &link)->object;
+    reinterpret_cast<Release>(Address(0x555bb0))(&link);
+    if (reinterpret_cast<Check>(Address(0x8001b0))(vehicle - 4))
+        return 2;
+    if (!occupant)
+        return 3;
+    const auto* faction = reinterpret_cast<Faction>(Address(0x850bc0))(occupant - 0xf0);
+    return faction && reinterpret_cast<Hostile>(Address(0x816650))(Read<const void*>(Address(0x1191710)), faction) ? 3 : 2;
+}
+
 /// Asks the native reticle whether the extended aim hit is a grapple target.
 /// <remarks>Restores the device's stock reticle mode. Sets reason when no anchor is returned.</remarks>
 Anchor ExtendedAnchor(void* device, unsigned normal, const char*& reason)
@@ -1121,7 +1148,7 @@ Anchor ExtendedAnchor(void* device, unsigned normal, const char*& reason)
     const unsigned mode = reinterpret_cast<Reticle>(Address(kGrappleReticle))(device);
     reticleSensor = nullptr;
     Write(device, 0x44, normal);
-    const auto anchor = CenteredAnchor(live.strong.object ? &target.link : nullptr, 0, hit.contact, mode);
+    const auto anchor = CenteredAnchor(live.strong.object ? &target.link : nullptr, StockTargetColor(live), hit.contact, mode);
     if (!anchor.mode)
         reason = mode ? "extended target category disabled" : "JC2 rejected the extended aim point";
     return anchor;
@@ -1236,8 +1263,8 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
                 nextExtendedLog = now + 500;
                 char message[224];
                 std::snprintf(message, sizeof(message),
-                              "Extended aim hit %.1f m from Rico past the stock aim ray at %.1f m from the camera, range %.1f m: %s.",
-                              aimDistance, frame.missedRay.limit, ConfiguredRange(owner),
+                              "Extended aim hit %.1f m from Rico past the stock aim ray at %.1f m from the camera, range %.1f m, HUD color %u: %s.",
+                              aimDistance, frame.missedRay.limit, ConfiguredRange(owner), frame.retained.color,
                               frame.retained.mode ? "accepted as a grapple target" : reason);
                 Log(message);
             }
