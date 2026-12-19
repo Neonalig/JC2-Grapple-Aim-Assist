@@ -137,4 +137,11 @@ int main()
     for (float n = 0; n <= 11; n += 0.5f)
         if (RangeMultiplier(n) != ((n >= 1 && n <= 10) ? n : 1.0f))
             return 12;
+
+    Ray extended{};
+    if (GrappleReach(4, 100, 120) != 126 || GrappleReach(4, 300, 120) != 300 || GrappleReach(4, 100, 0) != 100 ||
+        GrappleReach(4, 100, std::numeric_limits<float>::infinity()) != 100 ||
+        RetentionRay({{0, 0, 0}, {0, 0, 1}}, {0, 0, 115}, 4, 100, 0.99f, extended) ||
+        !RetentionRay({{0, 0, 0}, {0, 0, 1}}, {0, 0, 115}, 4, GrappleReach(4, 100, 120), 0.99f, extended))
+        return 15;
 }

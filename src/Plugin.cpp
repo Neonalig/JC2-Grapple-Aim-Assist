@@ -133,15 +133,25 @@ struct Shot
     HudTarget hud{};
     PhysicsAnchor physics{};
     LaunchOrigin origin{};
+    const char* reason{};
+    float distance{-1.0f};
 };
 
 struct AimRay
 {
     void* world{};
     Ray ray{};
-    float start{}, limit{};
+    float start{}, limit{}, reach{};
     int mask{}, mode{};
     unsigned group{};
+};
+
+struct ExtendedHit
+{
+    Contact contact{};
+    WeakTarget target;
+    float fraction{};
+    bool found{};
 };
 
 struct AimFrame
@@ -151,6 +161,7 @@ struct AimFrame
     Anchor retained{};
     LaunchOrigin origin{};
     AimRay missedRay{};
+    ExtendedHit extended;
     bool probing{};
     bool snapped{};
     float fov{};
@@ -893,6 +904,29 @@ void TryStepOver(const BYTE* owner, const BYTE* device)
     Log("Step Over released the wall grip and started the roof jump.");
 }
 
+float ConfiguredRange(const BYTE* owner)
+{
+    return jc2::PlayerGrappleRange(owner).base * rangeMultiplier;
+}
+
+/// Continues the captured aim ray from its native limit to the configured grapple reach.
+void FindExtendedHit()
+{
+    const auto& aim = frame.missedRay;
+    RayHit hit{};
+    {
+        const jc2::HandlerScope raycast("GrappleAimAssist::ExtendedRaycast");
+        if (!CastAimRay(aim.world, aim.ray, aim.limit, aim.reach, hit, aim.mask, aim.mode, aim.group))
+            return;
+    }
+    const float distance = aim.limit + (aim.reach - aim.limit) * hit.fraction;
+    const auto* target = RayTarget(hit);
+    frame.extended.contact = {aim.ray.origin + aim.ray.direction * distance, hit.normal};
+    frame.extended.target.Assign(target && target->control ? *target : TargetLink{});
+    frame.extended.fraction = (distance - aim.start) / (aim.reach - aim.start);
+    frame.extended.found = true;
+}
+
 bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, float limit,
                           RayHit* centre, void* collector, int mask, int mode, unsigned group)
 {
@@ -903,12 +937,27 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
         return hit;
 
     frame.missedRay = {};
+    frame.extended = {};
     if (frame.fov == 0.0f)
         return hit;
     if (flickScale != 0.0f)
         frame.look.Sample(ray->direction, GetTickCount64(), frame.fov);
-    if (frame.retained.mode)
-        frame.missedRay = {world, *ray, start, limit, mask, mode, group};
+    // The stock aim ray stops at max(weapon range, 100 m) from the camera, short of an extended grapple range.
+    const float range = rangeMultiplier > 1 ? ConfiguredRange(frame.owner) : 0.0f;
+    frame.missedRay = {world, *ray, start, limit, grapple::GrappleReach(start, limit, range), mask, mode, group};
+    if (frame.missedRay.reach <= limit)
+        return hit;
+    static float reportedLimit{};
+    if (logging && std::abs(limit - reportedLimit) > 1.0f)
+    {
+        reportedLimit = limit;
+        char message[128];
+        std::snprintf(message, sizeof(message), "The stock aim ray ends %.1f m from the camera. Grapple aim extends it to %.1f m.",
+                      limit, frame.missedRay.reach);
+        Log(message);
+    }
+    if (!(hit && centre->fraction >= 0.0f && centre->fraction < 1.0f))
+        FindExtendedHit();
     return hit;
 }
 
@@ -955,7 +1004,7 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
     Contact expected{};
     float probeLimit{};
     if (!WorldContact(frame.retained, expected) ||
-        !grapple::RetentionRay(miss.ray, expected.point, miss.start, miss.limit, cosine, candidate, &probeLimit))
+        !grapple::RetentionRay(miss.ray, expected.point, miss.start, miss.reach, cosine, candidate, &probeLimit))
         return false;
 
     RayHit probe{};
@@ -982,7 +1031,7 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
     if (frame.retained.physicsBody && !CapturePhysicsAnchor(probe, current, physics))
         return false;
     contact = current;
-    fraction = (distance - miss.start) / (miss.limit - miss.start);
+    fraction = (distance - miss.start) / (miss.reach - miss.start);
     return true;
 }
 
@@ -1032,12 +1081,10 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     frame.probing = false;
 }
 
-Anchor CenteredAnchor(const BYTE* sensor, Contact contact, unsigned mode)
+Anchor CenteredAnchor(const TargetLink* stock, unsigned color, Contact contact, unsigned mode)
 {
     if (mode != 1 && mode != 3)
         return {};
-    const auto color = Read<unsigned>(sensor, kAimColor);
-    const auto* stock = StockTarget(sensor);
     if (!stock)
         return mode == 3 && allowedTargets[0] ? Anchor{contact, {}, TargetKind::Geometry, mode, color} : Anchor{};
     if (!stock->control)
@@ -1053,6 +1100,31 @@ Anchor CenteredAnchor(const BYTE* sensor, Contact contact, unsigned mode)
         return {};
     const bool physicsBody = kind == TargetKind::Objects && !live.IsType(0x56aec0);
     return {transform.Local(contact), target, kind, mode, color, physicsBody};
+}
+
+float RicoDistance(const BYTE* owner, Point point)
+{
+    const auto delta = point - Read<Point>(owner, 0x18c);
+    return std::sqrt(grapple::Dot(delta, delta));
+}
+
+/// Asks the native reticle whether the extended aim hit is a grapple target.
+/// <remarks>Restores the device's stock reticle mode. Sets reason when no anchor is returned.</remarks>
+Anchor ExtendedAnchor(void* device, unsigned normal, const char*& reason)
+{
+    using Reticle = unsigned(__thiscall*)(void*);
+    const auto& hit = frame.extended;
+    const LiveTarget live(hit.target);
+    const SensorTarget target{hit.target.link, 0, &hit.contact.point};
+    const auto probe = ProbeSensor(hit.contact, hit.fraction, live.strong.object ? &target : nullptr);
+    reticleSensor = probe.data();
+    const unsigned mode = reinterpret_cast<Reticle>(Address(kGrappleReticle))(device);
+    reticleSensor = nullptr;
+    Write(device, 0x44, normal);
+    const auto anchor = CenteredAnchor(live.strong.object ? &target.link : nullptr, 0, hit.contact, mode);
+    if (!anchor.mode)
+        reason = mode ? "extended target category disabled" : "JC2 rejected the extended aim point";
+    return anchor;
 }
 
 HudTarget ProjectGrappleIcon(Point point, unsigned color, ULONGLONG now, DWORD focus)
@@ -1115,7 +1187,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         nextRetentionLog = now + 500;
         return true;
     };
-    const auto clear = [&](const char* reason, bool miss = false) {
+    const auto clear = [&](const char* reason, bool miss = false, float distance = -1.0f) {
         if (frame.snapped && logRetention())
         {
             char message[144];
@@ -1123,7 +1195,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             Log(message);
         }
         frame.snapped = false;
-        Publish(miss && clickOnMiss ? Shot{owner, device, {}, now, frame.focus, {}, {}, origin} : Shot{});
+        Publish(miss && clickOnMiss ? Shot{owner, device, {}, now, frame.focus, {}, {}, origin, reason, distance} : Shot{});
     };
     if (!(origin == frame.origin))
     {
@@ -1150,11 +1222,33 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const float fraction = Read<float>(sensor, 0x18);
     const auto centre = Read<Point>(sensor, kAimPoint);
     const bool directHit = fraction >= 0.0f && fraction < 1.0f;
+    const char* reason = "stock target or lost contact";
+    float aimDistance = directHit ? RicoDistance(owner, centre) : -1.0f;
+    if (!directHit && frame.extended.found)
+    {
+        aimDistance = RicoDistance(owner, frame.extended.contact.point);
+        if (grapple::PreferRetained(normal) && !frame.retained.mode)
+        {
+            frame.retained = ExtendedAnchor(device, normal, reason);
+            static ULONGLONG nextExtendedLog{};
+            if (logging && now >= nextExtendedLog)
+            {
+                nextExtendedLog = now + 500;
+                char message[224];
+                std::snprintf(message, sizeof(message),
+                              "Extended aim hit %.1f m from Rico past the stock aim ray at %.1f m from the camera, range %.1f m: %s.",
+                              aimDistance, frame.missedRay.limit, ConfiguredRange(owner),
+                              frame.retained.mode ? "accepted as a grapple target" : reason);
+                Log(message);
+            }
+        }
+    }
+    else if (!directHit)
+        reason = "no surface within the grapple range";
     const bool retain = grapple::PreferRetained(normal) && frame.retained.mode && frame.missedRay.world;
     Contact contact{};
     float probeFraction{};
     PhysicsAnchor physics;
-    const char* reason = "stock target or lost contact";
     if (retain && ProbeRetained(now, contact, probeFraction, physics, reason))
     {
         const LiveTarget live(frame.retained.target);
@@ -1176,7 +1270,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
             auto anchor = frame.retained;
             anchor.contact = moving ? transform.Local(contact) : contact;
             const auto hud = ProjectGrappleIcon(contact.point, frame.retained.color, now, frame.focus);
-            Publish({owner, device, anchor, now, frame.focus, hud, physics, origin});
+            Publish({owner, device, anchor, now, frame.focus, hud, physics, origin, nullptr, RicoDistance(owner, contact.point)});
             if (!frame.snapped && logRetention())
             {
                 const char* margin = frame.speedSquared >= 9.0f ? "fast movement" :
@@ -1193,8 +1287,9 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         reason = "JC2 rejected the probe";
         Write(device, 0x44, normal);
     }
-    frame.retained = directHit ? CenteredAnchor(sensor, {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
-    clear(reason, normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds));
+    frame.retained = directHit ? CenteredAnchor(StockTarget(sensor), Read<unsigned>(sensor, kAimColor),
+                                                {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
+    clear(reason, normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds), aimDistance);
     return normal;
 }
 
@@ -1405,7 +1500,14 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
         Write(action, 0x33, BYTE{1});
-        Log("Cancelled a first grapple with no target.");
+        char message[200];
+        if (shot.distance >= 0.0f)
+            std::snprintf(message, sizeof(message), "Cancelled a first grapple with no target (%s, aim %.1f m from Rico, range %.1f m).",
+                          shot.reason ? shot.reason : "unknown", shot.distance, ConfiguredRange(owner));
+        else
+            std::snprintf(message, sizeof(message), "Cancelled a first grapple with no target (%s, range %.1f m).",
+                          shot.reason ? shot.reason : "unknown", ConfiguredRange(owner));
+        Log(message);
         // Fire may run on a worker. Only the controller callback touches FMOD.
         queuedClick.store((std::uint64_t{shot.focus} << 32) | GetTickCount());
     }
@@ -1413,11 +1515,13 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         const auto range = jc2::PlayerGrappleRange(owner);
         const auto rico = Read<Point>(owner, 0x18c);
-        char message[200];
+        const auto* aim = Read<const BYTE*>(owner, kCharacterAim);
+        const float target = useTarget ? shot.distance : aim ? RicoDistance(owner, Read<Point>(aim, kAimPoint)) : -1.0f;
+        char message[256];
         std::snprintf(message, sizeof(message),
-                      "First grapple mode %u, %s, device target %u. Rico at (%.2f, %.2f, %.2f), range %.2f m.",
+                      "First grapple mode %u, %s, device target %u. Rico at (%.2f, %.2f, %.2f), target %.1f m, range %.2f m of %.2f m.",
                       mode, useTarget ? "retained aim" : "stock aim", Read<unsigned>(device, 0x44),
-                      rico.x, rico.y, rico.z, range.live ? *range.live : range.base);
+                      rico.x, rico.y, rico.z, target, range.live ? *range.live : range.base, range.base * rangeMultiplier);
         Log(message);
     }
 }

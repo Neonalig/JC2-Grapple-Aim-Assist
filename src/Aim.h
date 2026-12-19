@@ -264,6 +264,16 @@ inline bool SameSurface(Contact previous, Contact current, bool sameObject = fal
            (sameObject || Dot(previous.normal, current.normal) >= 0.8f);
 }
 
+constexpr float kReachMargin = 2.0f;
+
+/// Returns the aim ray length that covers a grapple range measured from Rico.
+/// <remarks>start is the ray distance to Rico. The result is never shorter than limit.</remarks>
+inline float GrappleReach(float start, float limit, float range)
+{
+    const float reach = start + range + kReachMargin;
+    return range > 0 && std::isfinite(reach) && reach > limit ? reach : limit;
+}
+
 inline float RangeMultiplier(float value)
 {
     return value >= 1 && value <= 10 ? value : 1.0f;
