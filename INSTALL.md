@@ -1,18 +1,18 @@
 # Install
 
-Install Asset Composition 0.10.0 or later. Open **Mods** in the main or pause menu, choose this mod, accept changes and restart JC2. For manual installation, extract the game files beside JustCause2.exe, skipping the fomod folder. Settings are saved per profile.
+Install Asset Composition 0.11.0 or later. Open **Mods** in the main or pause menu, choose this mod and change settings. Changes apply when you resume. For manual installation, extract the game files beside JustCause2.exe, skipping the fomod folder. Settings are saved per profile.
 
-Requires Asset Composition 0.10.0 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Asset Composition 0.11.0 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
 3. Start the game.
 
-Change the options in the in-game Mods menu or edit an existing legacy `JC2GrappleAimAssist.ini` and restart the game. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category.
+Change the options in the in-game Mods menu or edit an existing legacy `JC2GrappleAimAssist.ini`. Changes apply when you resume from the pause menu. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category.
 
 Set `RangeMultiplier` from `1` to `10` (default `1.5`). Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
 
-Enable **Diagnostic Logging** in Vortex or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off.
+Enable **Diagnostic Logging** in the Mods menu or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off.
 
 ## Black Market Test
 
@@ -36,6 +36,10 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 9. With Click on Miss enabled, tap Grapple looking at empty sky. Check for one click and no hook. Immediately grapple a moving vehicle, then try a two-anchor tether.
 
 10. Enable Diagnostic Logging. Close the parachute, tap Grapple at a reachable surface and retry during freefall. Open and close the chute and retry. Check the log for Grapple input lines through the fall. Phase 8 means input was unavailable. Save the log before restarting.
+
+11. From the pause menu, set Grapple Range to 5 and resume. Check the log for "Applied saved settings" and that a distant roof is now reachable. Set it to 1 and check stock reach returns without a restart.
+12. Turn off Click on Miss, Step Over and Fixed Geometry from the pause menu and resume. Check empty-sky taps launch the hook, Move Forward no longer climbs a ledge and the icon no longer holds on walls. Turn them back on and check each returns.
+13. Turn Diagnostic Logging on mid-session and resume. Check `JC2GrappleAimAssist.log` gains new lines.
 
 Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 

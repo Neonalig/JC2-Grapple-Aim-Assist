@@ -2,7 +2,7 @@
 
 ![Grapple Aim Assist](artwork/cover.png)
 
-Requires Asset Composition 0.7.18 or later.
+Requires Asset Composition 0.11.0 or later.
 
 Keep the grapple icon on geometry, destructibles and vehicles when the crosshair moves past their edges. A reachable target under the crosshair always takes priority. The hook follows the retained point as a target moves. Gun aim and the main crosshair use the stock aim point.
 

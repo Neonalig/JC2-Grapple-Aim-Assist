@@ -441,6 +441,15 @@ int main(int argc, char** argv)
     ApplyRange(ownerAddress);
     if (Read<float>(live.data(), 0xa0) != 475.0f)
         return 14;
+    Write(live.data(), 0xa0, 375.0f);
+    rangeMultiplier = 2;
+    ApplyRange(ownerAddress);
+    if (Read<float>(live.data(), 0xa0) != 150.0f)
+        return 15;
+    rangeMultiplier = 1;
+    ApplyRange(ownerAddress);
+    if (Read<float>(live.data(), 0xa0) != 75.0f)
+        return 16;
 
     frame.sensor = stockAim;
     reticleSensor = alternateAim;

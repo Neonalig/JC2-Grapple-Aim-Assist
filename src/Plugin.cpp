@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <vector>
 
 namespace
@@ -187,16 +188,16 @@ std::atomic<DWORD> focusEpoch{1};
 std::atomic<bool> hudSnagged{};
 std::atomic<DWORD> gameplayThread{};
 std::atomic<bool> fireEnabled{};
-bool logging;
-bool clickOnMiss;
-bool stepOver;
+jc2::logging::Live pluginLog;
+jc2::LiveSettings liveSettings{"jc2.grapple-aim-assist"};
+std::atomic<bool> clickOnMiss{true};
+std::atomic<bool> stepOver{true};
 wchar_t audioArchive[MAX_PATH];
 std::atomic<std::uint64_t> queuedClick{};
-float rangeMultiplier = 1.5f;
-float generalScale = 1.0f;
-float flickScale = 1.0f;
-std::array<bool, 3> allowedTargets{true, true, true};
-wchar_t logPath[MAX_PATH];
+std::atomic<float> rangeMultiplier{1.5f};
+std::atomic<float> generalScale{1.0f};
+std::atomic<float> flickScale{1.0f};
+std::array<std::atomic<bool>, 3> allowedTargets{{{true}, {true}, {true}}};
 LONG initialized;
 SRWLOCK shotLock = SRWLOCK_INIT;
 Shot published;
@@ -323,12 +324,17 @@ struct SensorTarget
 };
 static_assert(offsetof(SensorTarget, point) == 0x0c);
 
+bool Logging()
+{
+    return pluginLog.Enabled();
+}
+
 void Log(const char* message)
 {
-    if (logging)
+    if (Logging())
     {
         const jc2::HandlerScope handler("GrappleAimAssist::Log");
-        jc2::logging::Write(logPath, message);
+        pluginLog.Write(message);
     }
 }
 
@@ -419,7 +425,7 @@ void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
         availability = {owner, device, 0, focus, false};
         ++playerGeneration;
     }
-    if (logging && availability.launchTick && (activeWire || now >= availability.flightUntil))
+    if (Logging() && availability.launchTick && (activeWire || now >= availability.flightUntil))
     {
         event = activeWire ? "First wire observed" : "No wire observed before flight timeout";
         elapsed = now - availability.launchTick;
@@ -461,7 +467,7 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     {
         availability.allowed = allowed;
         availability.confirmed = GetTickCount64();
-        if (logging && action)
+        if (Logging() && action)
         {
             availability.mode = Read<unsigned>(action, 0x38);
             availability.active = Read<BYTE>(action, 0x31) != 0;
@@ -469,7 +475,7 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
         }
     }
     ReleaseSRWLockExclusive(&shotLock);
-    if (local && logging)
+    if (local && Logging())
     {
         const jc2::HandlerScope result(allowed ? "GrappleAimAssist::GrappleAllowed" :
                                                 "GrappleAimAssist::GrappleDenied");
@@ -662,7 +668,7 @@ void WatchFocus(bool foreground)
     else if (!foregroundSince)
     {
         foregroundSince = now;
-        if (logging)
+        if (Logging())
             LogWindowFocus();
     }
     else if ((focus & 1) && now - foregroundSince >= 500)
@@ -823,7 +829,7 @@ void TryStepOver(const BYTE* owner, const BYTE* device)
             PublishStep(velocity, now);
         else
         {
-            if (logging)
+            if (Logging())
             {
                 const auto delta = step.path.landing - feet;
                 char line[150];
@@ -868,7 +874,7 @@ void TryStepOver(const BYTE* owner, const BYTE* device)
     grapple::LedgeProbe probe;
     if (!grapple::ClearLedge(feet, impact, normal, cast, path, probe) || !path.Guide(feet, velocity))
     {
-        if (logging && reportedWire != wire)
+        if (Logging() && reportedWire != wire)
         {
             reportedWire = wire;
             char line[168];
@@ -948,7 +954,7 @@ bool __fastcall CaptureRay(void* world, void*, const Ray* ray, float start, floa
     if (frame.missedRay.reach <= limit)
         return hit;
     static float reportedLimit{};
-    if (logging && std::abs(limit - reportedLimit) > 1.0f)
+    if (Logging() && std::abs(limit - reportedLimit) > 1.0f)
     {
         reportedLimit = limit;
         char message[128];
@@ -1172,20 +1178,26 @@ HudTarget ProjectGrappleIcon(Point point, unsigned color, ULONGLONG now, DWORD f
     return target;
 }
 
+float appliedRange = std::numeric_limits<float>::quiet_NaN();
+
+/// Sets the live grapple range to the stock range times the configured multiplier.
+/// <remarks>Gameplay thread only. Leaves any other range, such as an in-flight bonus, untouched.</remarks>
 void ApplyRange(const BYTE* owner)
 {
     const auto [base, live] = jc2::PlayerGrappleRange(owner);
-    // Fire cleanup restores the configured range. Leave the in-flight bonus alone.
-    if (!live || !(base > 0 && std::isfinite(base * rangeMultiplier)) || *live != base)
+    const float range = base * rangeMultiplier.load();
+    // Fire cleanup restores the stock or previously applied range. A changed multiplier replaces the latter.
+    if (!live || !(base > 0 && std::isfinite(range)) || (*live != base && *live != appliedRange) || *live == range)
         return;
-    *live = base * rangeMultiplier;
-    static bool reported{};
-    if (!reported && logging)
+    *live = range;
+    appliedRange = range;
+    static float reported{};
+    if (reported != range && Logging())
     {
         char message[96];
-        std::snprintf(message, sizeof(message), "Grapple range %.1f m, extended to %.1f m.", base, base * rangeMultiplier);
+        std::snprintf(message, sizeof(message), "Grapple range %.1f m, set to %.1f m.", base, range);
         Log(message);
-        reported = true;
+        reported = range;
     }
 }
 
@@ -1196,8 +1208,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const auto native = reinterpret_cast<Reticle>(Address(kGrappleReticle));
     if (!OnGameplayThread() || !frame.owner || !CanAssist(frame.owner, device))
         return native(device);
-    if (rangeMultiplier > 1 && frame.owner == LocalPlayer() &&
-        PlayerDevice(frame.owner) == device && ActiveFocus(frame.focus))
+    if (frame.owner == LocalPlayer() && PlayerDevice(frame.owner) == device && ActiveFocus(frame.focus))
         ApplyRange(frame.owner);
     reticleRead = false;
     const unsigned normal = native(device);
@@ -1209,7 +1220,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     const auto now = GetTickCount64();
     static ULONGLONG nextRetentionLog{};
     const auto logRetention = [&] {
-        if (!logging || now < nextRetentionLog)
+        if (!Logging() || now < nextRetentionLog)
             return false;
         nextRetentionLog = now + 500;
         return true;
@@ -1229,7 +1240,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         frame.retained = {};
         frame.origin = origin;
         clear("grip changed");
-        if (origin.grip && logging)
+        if (origin.grip && Logging())
         {
             char message[128];
             std::snprintf(message, sizeof(message), "Entered %s grip. Wire %p, stock mode %u, aim sensor %s.",
@@ -1258,7 +1269,7 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         {
             frame.retained = ExtendedAnchor(device, normal, reason);
             static ULONGLONG nextExtendedLog{};
-            if (logging && now >= nextExtendedLog)
+            if (Logging() && now >= nextExtendedLog)
             {
                 nextExtendedLog = now + 500;
                 char message[224];
@@ -1488,7 +1499,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     const bool ready = owner && availability.owner == owner && availability.Ready(GetTickCount64());
     const auto shot = ready ? published : Shot{};
     ReleaseSRWLockShared(&shotLock);
-    if (logging && owner && owner == LocalPlayer() && !ready)
+    if (Logging() && owner && owner == LocalPlayer() && !ready)
         Log("Rico started a native grapple without current assist availability.");
     if (!ready || owner != LocalPlayer())
         return native(action, reference);
@@ -1501,7 +1512,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     native(action, reference);
     const unsigned mode = Read<unsigned>(action, 0x38);
     const bool firstShot = Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33) && (mode == 1 || mode == 4 || mode == 5);
-    if (logging && !firstShot)
+    if (Logging() && !firstShot)
     {
         char message[128];
         std::snprintf(message, sizeof(message), "Native grapple returned mode %u active %u cancelled %u.",
@@ -1517,7 +1528,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
         // A wall launch can still have the previous grip's wire attached.
-        availability.launchTick = logging && flight && mode != 5 ? now : 0;
+        availability.launchTick = Logging() && flight && mode != 5 ? now : 0;
         availability.wireTick = 0;
     }
     pending = useTarget ? PendingShot{action, shot, now} : PendingShot{};
@@ -1538,7 +1549,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         // Fire may run on a worker. Only the controller callback touches FMOD.
         queuedClick.store((std::uint64_t{shot.focus} << 32) | GetTickCount());
     }
-    else if (firstShot && logging && device)
+    else if (firstShot && Logging() && device)
     {
         const auto range = jc2::PlayerGrappleRange(owner);
         const auto rico = Read<Point>(owner, 0x18c);
@@ -1686,7 +1697,7 @@ void __fastcall ResolveGrapple(void* device, void*)
             : "The retained character or vehicle was unavailable. Using the world contact for the shot.";
     }
     shotResolved = true;
-    if (logging)
+    if (Logging())
     {
         char message[200];
         std::snprintf(message, sizeof(message), "%s Launch point (%.2f, %.2f, %.2f), action thread %lu.",
@@ -1843,7 +1854,7 @@ bool SetGameplayHooks(bool enable, HookTiming* sample = nullptr)
     const bool ready = WriteGameplayPatches(patches, enable, timing);
     if (sample)
         *sample = timing;
-    if (logging)
+    if (Logging())
     {
         char message[320];
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - started;
@@ -1919,8 +1930,58 @@ bool PauseAssist()
     return !gameplayHooks;
 }
 
+/// Reads the saved settings into the live values.
+void ReadSettings(const wchar_t* ini)
+{
+    pluginLog.Enable(jc2::logging::Enabled(ini, L"GrappleAimAssist"));
+    wchar_t value[32];
+    GetPrivateProfileStringW(L"GrappleAimAssist", L"RangeMultiplier", L"1.5", value, ARRAYSIZE(value), ini);
+    wchar_t* separator{};
+    const auto range = std::wcstof(value, &separator);
+    rangeMultiplier = *separator == L'\0' ? grapple::RangeMultiplier(range) : 1.0f;
+    clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0 && *audioArchive;
+    stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 1, ini) != 0;
+    const auto scale = [&](const wchar_t* key, bool canTurnOff) {
+        GetPrivateProfileStringW(L"GrappleAimAssist", key, L"Normal", value, ARRAYSIZE(value), ini);
+        if (_wcsicmp(value, L"Half") == 0)
+            return 0.5f;
+        if (_wcsicmp(value, L"Double") == 0)
+            return 2.0f;
+        return canTurnOff && _wcsicmp(value, L"Off") == 0 ? 0.0f : 1.0f;
+    };
+    generalScale = scale(L"GeneralMargin", false);
+    flickScale = scale(L"FlickMargin", true);
+    allowedTargets[0] = GetPrivateProfileIntW(L"GrappleAimAssist", L"Geometry", 1, ini) != 0;
+    allowedTargets[1] = GetPrivateProfileIntW(L"GrappleAimAssist", L"Objects", 1, ini) != 0;
+    allowedTargets[2] = GetPrivateProfileIntW(L"GrappleAimAssist", L"Vehicles", 1, ini) != 0;
+}
+
+/// Re-reads the saved settings after a Mods menu save.
+/// <remarks>Gameplay resume callback only, while the assist is paused.</remarks>
+void RefreshSettings()
+{
+    wchar_t ini[MAX_PATH];
+    if (!liveSettings.Changed() || !jc2::GameSettingsPath(ini, "jc2.grapple-aim-assist", L"JC2GrappleAimAssist.ini"))
+        return;
+    ReadSettings(ini);
+    if (!stepOver)
+        StopStep();
+    if (!clickOnMiss)
+        queuedClick.store(0);
+    constexpr const wchar_t* targetNames[]{L"off", L"on"};
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "Applied saved settings: range x%.1f, click on miss %ls, step over %ls, general margin x%.1f, flick margin x%.2f, "
+                  "geometry %ls, objects %ls, vehicles %ls.",
+                  rangeMultiplier.load(), targetNames[clickOnMiss.load()], targetNames[stepOver.load()], generalScale.load(),
+                  flickScale.load(), targetNames[allowedTargets[0].load()], targetNames[allowedTargets[1].load()],
+                  targetNames[allowedTargets[2].load()]);
+    Log(message);
+}
+
 bool ResumeAssist()
 {
+    RefreshSettings();
     // Let the native controller run once before testing availability.
     heldByScheduler = false;
     return true;
@@ -1928,7 +1989,7 @@ bool ResumeAssist()
 
 bool StartAssist()
 {
-    if (!jc2::WatchGameplay("GrappleAimAssist", PauseAssist, ResumeAssist, logging ? logPath : nullptr))
+    if (!jc2::WatchGameplay("GrappleAimAssist", PauseAssist, ResumeAssist, Logging() ? pluginLog.Path() : nullptr))
         return false;
     return ResumeAssist();
 }
@@ -2072,7 +2133,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
     if (stepOver)
         TryStepOver(owner, device);
-    if (logging)
+    if (Logging())
         TraceGrapple(owner, device, gameplayHooks);
     if (gameplayHooks && clickOnMiss)
         PlayQueuedClick(focus);
@@ -2187,38 +2248,15 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     if (!end)
         return;
     end[1] = L'\0';
-    if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0)
+    wchar_t logPath[MAX_PATH];
+    if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0 ||
+        swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         return;
     wchar_t ini[MAX_PATH];
     if (!jc2::GameSettingsPath(ini, "jc2.grapple-aim-assist", L"JC2GrappleAimAssist.ini"))
         return;
-    logging = jc2::logging::Enabled(ini, L"GrappleAimAssist");
-    wchar_t value[32];
-    GetPrivateProfileStringW(L"GrappleAimAssist", L"RangeMultiplier", L"1.5", value, ARRAYSIZE(value), ini);
-    wchar_t* separator{};
-    const auto range = std::wcstof(value, &separator);
-    rangeMultiplier = *separator == L'\0' ? grapple::RangeMultiplier(range) : 1.0f;
-    clickOnMiss = GetPrivateProfileIntW(L"GrappleAimAssist", L"ClickOnMiss", 1, ini) != 0;
-    stepOver = GetPrivateProfileIntW(L"GrappleAimAssist", L"StepOver", 1, ini) != 0;
-    if (clickOnMiss && swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
-        clickOnMiss = false;
-    if (logging)
-        DeleteFileW(logPath);
-    const auto scale = [&](const wchar_t* key, bool canTurnOff) {
-        GetPrivateProfileStringW(L"GrappleAimAssist", key, L"Normal", value, ARRAYSIZE(value), ini);
-        if (_wcsicmp(value, L"Half") == 0)
-            return 0.5f;
-        if (_wcsicmp(value, L"Double") == 0)
-            return 2.0f;
-        return canTurnOff && _wcsicmp(value, L"Off") == 0 ? 0.0f : 1.0f;
-    };
-    generalScale = scale(L"GeneralMargin", false);
-    flickScale = scale(L"FlickMargin", true);
-    allowedTargets = {
-        GetPrivateProfileIntW(L"GrappleAimAssist", L"Geometry", 1, ini) != 0,
-        GetPrivateProfileIntW(L"GrappleAimAssist", L"Objects", 1, ini) != 0,
-        GetPrivateProfileIntW(L"GrappleAimAssist", L"Vehicles", 1, ini) != 0,
-    };
+    pluginLog.Begin(logPath, jc2::logging::Enabled(ini, L"GrappleAimAssist"));
+    ReadSettings(ini);
 
     image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     if (!image)
@@ -2235,7 +2273,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     const auto schedule = jc2::WorkerScheduler();
     if (!jc2::GetAudio() || !schedule || !jc2::WatchWindow("GrappleAimAssist::WatchGameplayWindow", WatchGameplayWindow, 25) ||
         !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50) ||
-        !jc2::QueueStartup("GrappleAimAssist::Install", StartAssist, logging ? logPath : nullptr))
+        !jc2::QueueStartup("GrappleAimAssist::Install", StartAssist, Logging() ? pluginLog.Path() : nullptr))
     {
         Log("Grapple Aim Assist requires Asset Composition 0.7.18 or later.");
         return;
