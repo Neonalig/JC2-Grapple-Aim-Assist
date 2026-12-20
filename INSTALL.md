@@ -48,6 +48,7 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 18. With Wingsuit, Parachute Improvements, Independent Tether and Panau Radio installed, check the log reaches "JC2 allowed grapple" after loading a save. A "did not join the player aim callback within 5 s" line means another mod hooked above the flight mods. Check aim assist still holds the icon.
 19. With logging on, sweep the aim across a cliff or roof 115 to 125 m away at 1.5x range, standing and while running backwards. Check the icon drops just inside the range edge instead of holding a point the hook cannot reach, and the log shows "past the grapple range". Fire at the furthest held point and check the wire attaches.
 20. Grapple while swimming and during the tip into a skydive. If the hook does not fly, check you can grapple again within half a second and the log shows "Released a grapple shot with no hook in flight and no wire".
+21. At 1.5x range with logging on, tap Grapple at a surface 90 to 120 m away, standing and while running. Check Rico reels to it and the log shows "Grapple action finished. Hook range 120.0 m instead of the stock 80.0 m" followed by "First wire observed". Repeat at 1x and check the line reads 80.0 m for both.
 
 Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 

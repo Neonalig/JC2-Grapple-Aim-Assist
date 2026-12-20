@@ -48,6 +48,9 @@ constexpr DWORD kFireStartSlot = 0xec3aec;
 constexpr DWORD kFireUpdateSlot = 0xec3af0;
 constexpr DWORD kGrapplingHook = 0xeba84c;
 constexpr DWORD kHookCollision = 0x6e4146;
+/// <remarks>The grapple action finish sets the hook range back to the stock range through this call.</remarks>
+constexpr DWORD kFinishRange = 0x5fc077;
+constexpr DWORD kSetHookRange = 0x7530f0;
 
 struct RayHit
 {
@@ -1309,6 +1312,28 @@ void ApplyRange(const BYTE* owner)
     }
 }
 
+/// Sets the hook range when a grapple action finishes, keeping the configured multiplier for the local player.
+/// <remarks>Gameplay thread only. Replaces the stock call that restores the unscaled range. The hook update retracts an
+/// attached hook farther from Rico than this range, so the stock value cut wires anchored past it.</remarks>
+void __fastcall FinishHookRange(BYTE* hook, void*, float base)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::FinishHookRange");
+    const auto* owner = LocalPlayer();
+    const bool local = owner && jc2::PlayerGrappleRange(owner).live == reinterpret_cast<float*>(hook + 0xa0);
+    const float range = local ? base * rangeMultiplier.load() : base;
+    using SetRange = void(__thiscall*)(BYTE*, float);
+    reinterpret_cast<SetRange>(Address(kSetHookRange))(hook, range);
+    if (local && Logging())
+    {
+        const auto offset = Read<Point>(hook, 0x60) - Read<Point>(owner, 0x18c);
+        char message[160];
+        std::snprintf(message, sizeof(message),
+                      "Grapple action finished. Hook range %.1f m instead of the stock %.1f m, hook %.1f m from Rico.",
+                      range, base, std::sqrt(grapple::Dot(offset, offset)));
+        Log(message);
+    }
+}
+
 /// Returns whether Rico's own motion carries a shot onto a surface just beyond the grapple range.
 /// <remarks>Gameplay thread only. aimDistance is the surface distance from Rico, or negative when the aim ray found none.
 /// Allows the full flight timeout, so a falling Rico keeps stock shots at ground slightly out of range.</remarks>
@@ -2112,6 +2137,7 @@ auto& GameplayPatches()
         RedirectCall(0x61e009, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61e197, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(kHookCollision, kCastRay, reinterpret_cast<Hook>(&HookCollision)),
+        RedirectCall(kFinishRange, kSetHookRange, reinterpret_cast<Hook>(&FinishHookRange)),
         {0x61d71f, reinterpret_cast<Hook>(&ShotLoadEdx), 0xe8, {0x8b, 0x96, 0x34, 0x0a, 0, 0}, 6},
         {0x61d771, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61d8a4, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
