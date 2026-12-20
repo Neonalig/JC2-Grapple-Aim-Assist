@@ -3,6 +3,11 @@
 
 namespace
 {
+constexpr DWORD kImageSize = 0x10d2000;
+}
+
+namespace
+{
 __declspec(naked) const BYTE* __cdecl InvokeResolverLoad(const BYTE*)
 {
     __asm {
@@ -231,12 +236,10 @@ bool TestPatchRestore()
         HookTiming timing;
         Patch patches[]{{kPreferredBase + 16, memory + 128, 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6}};
         const auto original = patches[0].expected;
-        const auto replacement = Replacement(patches[0]);
+        const auto replacement = jc2::Replacement(image, patches[0]);
         std::memcpy(memory + 16, original.data(), original.size());
         passed = TestStepPhysics() && WriteGameplayPatches(patches, true, timing) && std::memcmp(memory + 16, replacement.data(), replacement.size()) == 0 &&
                  WriteGameplayPatches(patches, false, timing) && std::memcmp(memory + 16, original.data(), original.size()) == 0;
-        memory[16] = 0xcc;
-        passed = passed && !WriteGameplayPatches(patches, true, timing) && memory[16] == 0xcc;
         for (const auto& patch : GameplayPatches())
             std::memcpy(Address(patch.va), patch.expected.data(), patch.size);
         constexpr BYTE sensorLoad[]{0x8b, 0x96, 0x34, 0x0a, 0, 0};

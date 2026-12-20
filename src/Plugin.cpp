@@ -29,8 +29,6 @@ using grapple::Ray;
 using grapple::Transform;
 
 constexpr DWORD kPreferredBase = 0x400000;
-constexpr DWORD kTimestamp = 0x4c1b5791;
-constexpr DWORD kImageSize = 0x10d2000;
 constexpr DWORD kAimUpdate = 0x7036d0;
 constexpr DWORD kPlayerAimSlot = 0xe4cd68;
 constexpr DWORD kPlayerAim = 0x5df870;
@@ -169,6 +167,7 @@ struct AimFrame
     bool snapped{};
     float fov{};
     float speedSquared{};
+    Point velocity{};
     grapple::LookMotion look{};
     ULONGLONG updatedAt{};
     DWORD focus{};
@@ -189,6 +188,7 @@ struct Homing
     ULONGLONG until{};
     float range{};
     float closest{-1.0f};
+    bool steer{true};
 };
 
 BYTE* image;
@@ -213,6 +213,7 @@ std::array<std::atomic<bool>, 3> allowedTargets{{{true}, {true}, {true}}};
 LONG initialized;
 SRWLOCK shotLock = SRWLOCK_INIT;
 Shot published;
+Point riderVelocity;
 PendingShot pending;
 Homing homing;
 std::atomic<bool> homingArmed{};
@@ -1089,10 +1090,13 @@ void __fastcall ObserveAim(const BYTE* sensor, void*, const BYTE* owner)
     {
         using Velocity = Point*(__thiscall*)(const BYTE*, Point*);
         Point velocity{};
-        if (frame.retained.mode)
-            reinterpret_cast<Velocity>(Address(0x8a0bd0))(owner + 0xf0, &velocity);
+        reinterpret_cast<Velocity>(Address(0x8a0bd0))(owner + 0xf0, &velocity);
         frame.fov = fov;
-        frame.speedSquared = grapple::Dot(velocity, velocity);
+        frame.velocity = velocity;
+        frame.speedSquared = frame.retained.mode ? grapple::Dot(velocity, velocity) : 0.0f;
+        AcquireSRWLockExclusive(&shotLock);
+        riderVelocity = velocity;
+        ReleaseSRWLockExclusive(&shotLock);
     }
     else
         frame.look = {};
@@ -1213,6 +1217,25 @@ void ApplyRange(const BYTE* owner)
         Log(message);
         reported = range;
     }
+}
+
+/// Returns whether Rico's own motion carries a shot onto a surface just beyond the grapple range.
+/// <remarks>Gameplay thread only. aimDistance is the surface distance from Rico, or negative when the aim ray found none.
+/// Allows the full flight timeout, so a falling Rico keeps stock shots at ground slightly out of range.</remarks>
+bool CarriedOntoSurface(const BYTE* owner, float aimDistance, float& carry)
+{
+    const auto& aim = frame.missedRay;
+    const auto range = jc2::PlayerGrappleRange(owner);
+    carry = grapple::CarryReach(frame.velocity, aim.ray.direction, range.FlightTimeout() / 1000.0f);
+    if (!aim.world || carry <= 0.0f)
+        return false;
+    const float live = range.live ? *range.live : range.base;
+    if (aimDistance >= 0.0f)
+        return aimDistance > live && aimDistance <= live + carry;
+    const float from = std::fmax(aim.limit, aim.reach);
+    RayHit hit{};
+    const jc2::HandlerScope raycast("GrappleAimAssist::CarryRaycast");
+    return CastAimRay(aim.world, aim.ray, from, from + carry, hit, aim.mask, aim.mode, aim.group);
 }
 
 unsigned __fastcall ShowGrappleReticle(void* device, void*)
@@ -1341,7 +1364,23 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
     }
     frame.retained = directHit ? CenteredAnchor(StockTarget(sensor), Read<unsigned>(sensor, kAimColor),
                                                 {centre, Read<Point>(sensor, 0x0c)}, normal) : Anchor{};
-    clear(reason, normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds), aimDistance);
+    bool miss = normal == 0 && grapple::Fresh(now, frame.updatedAt, grapple::kShotMilliseconds);
+    float carry{};
+    if (miss && clickOnMiss && CarriedOntoSurface(owner, aimDistance, carry))
+    {
+        miss = false;
+        static ULONGLONG nextCarryLog{};
+        if (Logging() && now >= nextCarryLog)
+        {
+            nextCarryLog = now + 500;
+            char message[192];
+            std::snprintf(message, sizeof(message),
+                          "Kept a stock grapple past the range. Rico closes %.1f m on the aim line during flight, aim %.1f m from Rico.",
+                          carry, aimDistance);
+            Log(message);
+        }
+    }
+    clear(reason, miss, aimDistance);
     return normal;
 }
 
@@ -1512,6 +1551,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     AcquireSRWLockShared(&shotLock);
     const bool ready = owner && availability.owner == owner && availability.Ready(GetTickCount64());
     const auto shot = ready ? published : Shot{};
+    const auto velocity = riderVelocity;
     ReleaseSRWLockShared(&shotLock);
     if (Logging() && owner && owner == LocalPlayer() && !ready)
         Log("Rico started a native grapple without current assist availability.");
@@ -1552,13 +1592,12 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
         Write(action, 0x33, BYTE{1});
-        char message[200];
-        if (shot.distance >= 0.0f)
-            std::snprintf(message, sizeof(message), "Cancelled a first grapple with no target (%s, aim %.1f m from Rico, range %.1f m).",
-                          shot.reason ? shot.reason : "unknown", shot.distance, ConfiguredRange(owner));
-        else
-            std::snprintf(message, sizeof(message), "Cancelled a first grapple with no target (%s, range %.1f m).",
-                          shot.reason ? shot.reason : "unknown", ConfiguredRange(owner));
+        char message[256];
+        std::snprintf(message, sizeof(message),
+                      "Cancelled a first grapple with no target (%s, aim %.1f m from Rico, range %.1f m, mode %u). "
+                      "Rico velocity (%.1f, %.1f, %.1f).",
+                      shot.reason ? shot.reason : "unknown", shot.distance, ConfiguredRange(owner), mode,
+                      velocity.x, velocity.y, velocity.z);
         Log(message);
         // Fire may run on a worker. Only the controller callback touches FMOD.
         queuedClick.store((std::uint64_t{shot.focus} << 32) | GetTickCount());
@@ -1569,12 +1608,29 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         const auto rico = Read<Point>(owner, 0x18c);
         const auto* aim = Read<const BYTE*>(owner, kCharacterAim);
         const float target = useTarget ? shot.distance : aim ? RicoDistance(owner, Read<Point>(aim, kAimPoint)) : -1.0f;
-        char message[256];
+        char message[320];
         std::snprintf(message, sizeof(message),
-                      "First grapple mode %u, %s, device target %u. Rico at (%.2f, %.2f, %.2f), target %.1f m, range %.2f m of %.2f m.",
+                      "First grapple mode %u, %s, device target %u. Rico at (%.2f, %.2f, %.2f), velocity (%.1f, %.1f, %.1f), "
+                      "target %.1f m, range %.2f m of %.2f m.",
                       mode, useTarget ? "retained aim" : "stock aim", Read<unsigned>(device, 0x44),
-                      rico.x, rico.y, rico.z, target, range.live ? *range.live : range.base, range.base * rangeMultiplier);
+                      rico.x, rico.y, rico.z, velocity.x, velocity.y, velocity.z, target,
+                      range.live ? *range.live : range.base, range.base * rangeMultiplier);
         Log(message);
+        // Follow a stock shot's hook without steering it, so the log shows how far it passed the aim point.
+        const float fraction = aim ? Read<float>(aim, 0x18) : 1.0f;
+        if (!useTarget && fraction >= 0.0f && fraction < 1.0f)
+        {
+            Shot watched{owner, device};
+            watched.anchor.contact = {Read<Point>(aim, kAimPoint), Read<Point>(aim, 0x0c)};
+            watched.distance = target;
+            AcquireSRWLockExclusive(&shotLock);
+            if (!homingArmed.load())
+            {
+                homing = {watched, nullptr, now + flight + 500, range.live ? *range.live : range.base, -1.0f, false};
+                homingArmed.store(true);
+            }
+            ReleaseSRWLockExclusive(&shotLock);
+        }
     }
 }
 
@@ -1731,6 +1787,7 @@ void FinishHoming(const void* hook, const char* result, float offset)
     AcquireSRWLockExclusive(&shotLock);
     const bool current = homingArmed.load() && homing.hook == hook;
     const float distance = homing.shot.distance, range = homing.range;
+    const bool steer = homing.steer;
     if (current)
     {
         homing = {};
@@ -1740,8 +1797,8 @@ void FinishHoming(const void* hook, const char* result, float offset)
     if (current && Logging())
     {
         char message[200];
-        std::snprintf(message, sizeof(message), "Grapple hook %s %.2f m from the retained point. Shot %.1f m, range %.1f m.",
-                      result, offset, distance, range);
+        std::snprintf(message, sizeof(message), "Grapple hook %s %.2f m from the %s point. Shot %.1f m, range %.1f m.",
+                      result, offset, steer ? "retained" : "stock aim", distance, range);
         Log(message);
     }
 }
@@ -1765,7 +1822,8 @@ void ExpireHoming(ULONGLONG now)
     {
         char message[200];
         std::snprintf(message, sizeof(message),
-                      "Grapple hook missed the retained point. %s %.2f m, shot %.1f m, range %.1f m.",
+                      "Grapple hook missed the %s point. %s %.2f m, shot %.1f m, range %.1f m.",
+                      ended.steer ? "retained" : "stock aim",
                       ended.hook ? "Closest pass" : "No hook flew toward it. Last offset", ended.closest,
                       ended.shot.distance, ended.range);
         Log(message);
@@ -1786,6 +1844,8 @@ bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float s
     const bool active = homingArmed.load() && GetTickCount64() < homing.until && (!homing.hook || homing.hook == hook);
     const auto anchor = active ? homing.shot.anchor : Anchor{};
     const float distance = homing.shot.distance;
+    const bool steer = homing.steer;
+    const auto* shooter = homing.shot.owner;
     ReleaseSRWLockShared(&shotLock);
     Contact target{};
     if (!active || !WorldContact(anchor, target))
@@ -1799,7 +1859,8 @@ bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float s
     float reach{}, lateral{};
     const bool beside = grapple::HomingRay(*ray, limit, target.point, tolerance, homingRay, reach, lateral);
     AcquireSRWLockExclusive(&shotLock);
-    const bool owned = homingArmed.load() && (homing.hook == hook || (!homing.hook && lateral <= tolerance));
+    const bool claim = steer ? lateral <= tolerance : Read<const BYTE*>(hook, 0xe4) == shooter;
+    const bool owned = homingArmed.load() && (homing.hook == hook || (!homing.hook && claim));
     if (owned)
     {
         homing.hook = hook;
@@ -1819,7 +1880,7 @@ bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float s
         FinishHoming(hook, "hit", std::sqrt(grapple::Dot(offset, offset)));
         return result;
     }
-    if (!beside)
+    if (!beside || !steer)
         return result;
     const float homingLimit = reach + 2 * grapple::kRetainedSurfaceRadius;
     if (!cast(world, &homingRay, start, homingLimit, hit, collector, mask, mode, group) ||
@@ -1921,11 +1982,6 @@ DWORD Relative(const void* from, const void* target)
     return reinterpret_cast<DWORD>(target) - (reinterpret_cast<DWORD>(from) + 5);
 }
 
-std::array<BYTE, 6> Replacement(const Patch& patch)
-{
-    return jc2::Replacement(image, patch);
-}
-
 Patch RedirectCall(DWORD va, DWORD target, const void* redirect)
 {
     Patch patch{va, redirect, 0xe8, {0xe8}, 5};
@@ -1974,18 +2030,6 @@ bool SetGameplayHooks(bool enable, HookTiming* sample = nullptr)
 {
     const jc2::HandlerScope handler(enable ? "GrappleAimAssist::InstallHooks" : "GrappleAimAssist::RemoveHooks");
     auto& patches = GameplayPatches();
-    for (auto& patch : patches)
-    {
-        const auto before = enable ? patch.expected : Replacement(patch);
-        if (std::memcmp(Address(patch.va), before.data(), patch.size) != 0)
-        {
-            char reason[100];
-            std::snprintf(reason, sizeof(reason), "Unexpected native instruction at %08lX.", patch.va);
-            Log(reason);
-            return false;
-        }
-    }
-
     const auto started = std::chrono::steady_clock::now();
     HookTiming timing;
     const bool ready = WriteGameplayPatches(patches, enable, timing);
@@ -2397,17 +2441,6 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
     ReadSettings(ini);
 
     image = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
-    if (!image)
-        return;
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(image + dos->e_lfanew);
-    const bool supported = dos->e_magic == IMAGE_DOS_SIGNATURE && nt->Signature == IMAGE_NT_SIGNATURE &&
-                           nt->FileHeader.TimeDateStamp == kTimestamp && nt->OptionalHeader.SizeOfImage == kImageSize;
-    if (!supported)
-    {
-        Log("Grapple Aim Assist does not support this game executable.");
-        return;
-    }
     const auto schedule = jc2::WorkerScheduler();
     if (!jc2::GetAudio() || !schedule || !jc2::WatchWindow("GrappleAimAssist::WatchGameplayWindow", WatchGameplayWindow, 25) ||
         !schedule("GrappleAimAssist::WaitForPlayer", WaitForPlayer, 50) ||

@@ -164,4 +164,7 @@ int main()
     if (nearFraction != 0.5f || near.origin.z != 0 || farFraction != 0.5f ||
         std::abs(far.origin.z + far.direction.z * 4 * farFraction - 6) > 0.001f)
         return 28;
+    if (CarryReach({0, -40, 0}, {0, -1, 0}, 1.8f) != 72.0f || CarryReach({0, -40, 0}, {1, 0, 0}, 1.8f) != 0.0f ||
+        CarryReach({0, -40, 0}, {0, 1, 0}, 1.8f) != 0.0f)
+        return 29;
 }

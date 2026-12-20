@@ -307,6 +307,14 @@ inline bool HomingRay(Ray step, float length, Point target, float tolerance, Ray
     return true;
 }
 
+/// Returns how much further a shot reaches because Rico closes on its aim line during the hook's flight.
+/// <remarks>velocity in m/s, direction a unit vector and flight in seconds. Zero when Rico is not moving along the aim.</remarks>
+inline float CarryReach(Point velocity, Point direction, float flight)
+{
+    const float carry = Dot(velocity, direction) * flight;
+    return carry > 0 && std::isfinite(carry) ? carry : 0.0f;
+}
+
 /// Expresses a hit distance along ray as a fraction of a fixed step length.
 /// <remarks>Moves the ray origin forward when the hit lies beyond the step, keeping origin + direction * length * fraction
 /// on the hit.</remarks>

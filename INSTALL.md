@@ -42,6 +42,9 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 13. Turn Diagnostic Logging on mid-session and resume. Check `JC2GrappleAimAssist.log` gains new lines.
 14. With logging on, hold the icon on a distant roof edge 90 to 120 m away and fire. Repeat while standing, falling and under the parachute, and on a thin rail or pole. Each shot should attach. Check the log for a "Grapple hook hit" or "Grapple hook steered" line after each "retained aim" shot. Save the log if a line reads "Grapple hook missed the retained point".
 
+15. With logging on, close the parachute high above flat ground. Look straight down while the grapple icon is still empty and tap Grapple as you fall. Check the hook fires instead of a click and the log shows "Kept a stock grapple past the range". Repeat at a wall straight ahead and check the log line "Grapple hook hit ... from the stock aim point" or "missed the stock aim point" with its closest pass.
+16. If a grapple fired while falling does not attach, save `JC2GrappleAimAssist.log` and `JC2IndependentTether.log` straight away. The "First grapple" line now records Rico's velocity.
+
 Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 
 The mod restores stock instructions at the start of a focus or display change. It rearms the assist after focus stabilizes and a stock gameplay update completes.
