@@ -4,7 +4,7 @@
     "JC2 Asset Composition": ">=0.7.18"
   },
   "category": "Grappling Hook",
-  "description": "Keep the grapple on a target as the crosshair moves past its edge. Requires a Win32 ASI loader. Requires JC2 Asset Composition 0.7.18 or later.",
+  "description": "Keep the grapple on a target as the crosshair moves past its edge.",
   "build": {
     "kind": "cmake"
   }
