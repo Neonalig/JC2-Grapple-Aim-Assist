@@ -57,6 +57,24 @@ bool TestGrappleTrace()
            !trace.Sample(9275, 2, 0, 0, 0, 0);
 }
 
+bool TestFlightPath()
+{
+    Write(Address(0x11965c8), 0, 0x143u);
+    Availability sample{};
+    for (const unsigned state : {0x22u, 0x22u, 0x143u, 0x26u, 0x2bu, 0x2au})
+        RecordFlightState(sample, state);
+    char text[128];
+    DescribeFlightPath(sample, text, sizeof(text));
+    if (sample.flightSteps != 5 || std::strcmp(text, " Movement 00000022 > 00000143 > 00000026 > 0000002B (+1). "
+                                                     "Rico entered S_FALL_TO_SKYDIVE after the launch.") != 0)
+        return false;
+    Availability launched{};
+    RecordFlightState(launched, 0x143u);
+    RecordFlightState(launched, 0x22u);
+    DescribeFlightPath(launched, text, sizeof(text));
+    return std::strcmp(text, " Movement 00000143 > 00000022.") == 0;
+}
+
 bool TestAvailability(BYTE* memory)
 {
     const LaunchOrigin free{}, attached{memory, 0}, wall{memory, 1}, hanging{nullptr, 2};
@@ -67,7 +85,7 @@ bool TestAvailability(BYTE* memory)
 
     auto** slot = reinterpret_cast<void**>(Address(kCanFireSlot));
     *slot = memory;
-    if (AttachAvailability())
+    if (!AttachAvailability() || reinterpret_cast<void*>(nextCanFire.load()) != memory)
         return false;
     *slot = Address(kCanFire);
     if (!AttachAvailability() || !AttachAvailability() ||
@@ -190,12 +208,11 @@ bool TestStepPhysics()
 {
     for (auto& air : airSlots)
         Write(Address(air.slot), 0, Address(air.native));
+    // Another mod's callback in a slot is chained like the stock one.
     Write(Address(airSlots[2].slot), 0, image);
-    if (AttachStepPhysics() || Read<BYTE*>(Address(airSlots[0].slot)) != Address(airSlots[0].native) ||
-        Read<BYTE*>(Address(airSlots[1].slot)) != Address(airSlots[1].native))
-        return false;
-    Write(Address(airSlots[2].slot), 0, Address(airSlots[2].native));
-    if (!AttachStepPhysics() || !AttachStepPhysics())
+    if (!AttachStepPhysics() || !AttachStepPhysics() ||
+        reinterpret_cast<BYTE*>(airSlots[2].next.load()) != image ||
+        reinterpret_cast<BYTE*>(airSlots[0].next.load()) != Address(airSlots[0].native))
         return false;
     std::array<BYTE, 0xb0> input{};
     Write(input.data(), 0x88, 1.0f / 60);
@@ -304,12 +321,15 @@ bool TestPatchRestore()
         gameplayHooks = SetGameplayHooks(true);
         passed = passed && gameplayHooks && PauseAssist() && heldByScheduler && !gameplayHooks &&
                  !fireEnabled && ResumeAssist() && !heldByScheduler && !gameplayHooks;
-        passed = passed && TestGrappleTrace() && TestAvailability(memory);
+        passed = passed && TestGrappleTrace() && TestAvailability(memory) && TestFlightPath();
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);
         *tick = memory;
-        passed = passed && !AttachFireCallbacks() && *start == Address(kFireStart);
+        passed = passed && AttachFireCallbacks() && nextFire == memory &&
+                 *start == reinterpret_cast<void*>(&StartFire);
+        nextFire = nullptr;
+        *start = Address(kFireStart);
         *tick = Address(kFireUpdate);
         passed = passed && AttachFireCallbacks() && *start == reinterpret_cast<void*>(&StartFire) &&
                  *tick == reinterpret_cast<void*>(&UpdateFire) && nextFireStart == Address(kFireStart) &&

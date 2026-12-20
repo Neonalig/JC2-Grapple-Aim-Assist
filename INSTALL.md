@@ -44,6 +44,8 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 
 15. With logging on, close the parachute high above flat ground. Look straight down while the grapple icon is still empty and tap Grapple as you fall. Check the hook fires instead of a click and the log shows "Kept a stock grapple past the range". Repeat at a wall straight ahead and check the log line "Grapple hook hit ... from the stock aim point" or "missed the stock aim point" with its closest pass.
 16. If a grapple fired while falling does not attach, save `JC2GrappleAimAssist.log` and `JC2IndependentTether.log` straight away. The "First grapple" line now records Rico's velocity.
+17. With logging and Falling Control on, close the parachute high up and wait about one second until Rico tips into a skydive. Tap Grapple at a reachable surface just before and during the tip, then tap again. Save all JC2 logs if a shot does not fire. Check for "No wire observed before flight timeout ... Movement" and "Grapple press denied: the shot fired ... is still in flight".
+18. With Wingsuit, Parachute Improvements, Independent Tether and Panau Radio installed, check the log reaches "JC2 allowed grapple" after loading a save. A "did not join the player aim callback within 5 s" line means another mod hooked above the flight mods. Check aim assist still holds the icon.
 
 Asset Composition suspends aim assist when leaving gameplay. After the player stabilizes, aim assist waits for a stock controller update and grapple availability before rearming.
 

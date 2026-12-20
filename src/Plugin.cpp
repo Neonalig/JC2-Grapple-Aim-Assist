@@ -398,6 +398,8 @@ struct Availability
     ULONGLONG lastGrapple{}, flightUntil{};
     ULONGLONG launchTick{}, wireTick{};
     unsigned mode{}, active{}, cancelled{};
+    std::array<unsigned, 4> flightPath{};
+    unsigned flightSteps{};
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
     // between them without granting permission to assist another shot.
@@ -428,9 +430,39 @@ std::atomic<unsigned> playerGeneration{};
 using CanFire = bool(__thiscall*)(void*, const void*);
 std::atomic<CanFire> nextCanFire{};
 
-void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
+/// <summary>Records a movement state Rico passes through while a first grapple shot is in flight.</summary>
+/// <remarks>Keeps the first four distinct states. flightSteps counts every change.</remarks>
+void RecordFlightState(Availability& sample, unsigned movement)
+{
+    if (sample.flightSteps && sample.flightPath[(std::min)(sample.flightSteps, 4u) - 1] == movement)
+        return;
+    if (sample.flightSteps < sample.flightPath.size())
+        sample.flightPath[sample.flightSteps] = movement;
+    ++sample.flightSteps;
+}
+
+/// <summary>Writes the movement states of a lost shot and names a state change known to drop the hook.</summary>
+void DescribeFlightPath(const Availability& sample, char* text, size_t size)
+{
+    int used = std::snprintf(text, size, " Movement");
+    bool skydiveEntry = false;
+    const auto fallToSkydive = Read<unsigned>(Address(0x11965c8));
+    for (unsigned i = 0; i < (std::min)(sample.flightSteps, 4u) && used > 0 && size_t(used) < size; ++i)
+    {
+        used += std::snprintf(text + used, size - used, "%s%08X", i ? " > " : " ", sample.flightPath[i]);
+        skydiveEntry |= i && sample.flightPath[i] == fallToSkydive;
+    }
+    if (used > 0 && size_t(used) < size && sample.flightSteps > 4)
+        used += std::snprintf(text + used, size - used, " (+%u)", sample.flightSteps - 4);
+    if (used > 0 && size_t(used) < size)
+        std::snprintf(text + used, size - used, skydiveEntry ?
+                      ". Rico entered S_FALL_TO_SKYDIVE after the launch." : ".");
+}
+
+void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false, unsigned movement = 0)
 {
     const char* event = nullptr;
+    char path[96]{};
     ULONGLONG elapsed{};
     AcquireSRWLockExclusive(&shotLock);
     const auto now = GetTickCount64();
@@ -440,9 +472,13 @@ void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
         availability = {owner, device, 0, focus, false};
         ++playerGeneration;
     }
+    if (availability.launchTick && movement)
+        RecordFlightState(availability, movement);
     if (Logging() && availability.launchTick && (activeWire || now >= availability.flightUntil))
     {
         event = activeWire ? "First wire observed" : "No wire observed before flight timeout";
+        if (!activeWire)
+            DescribeFlightPath(availability, path, sizeof(path));
         elapsed = now - availability.launchTick;
         availability.launchTick = 0;
         availability.wireTick = activeWire ? now : 0;
@@ -461,9 +497,9 @@ void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false)
     ReleaseSRWLockExclusive(&shotLock);
     if (event)
     {
-        char message[128];
-        std::snprintf(message, sizeof(message), "%s after %llu ms. Device target %u.", event, elapsed,
-                      Read<unsigned>(device, 0x44));
+        char message[224];
+        std::snprintf(message, sizeof(message), "%s after %llu ms. Device target %u.%s", event, elapsed,
+                      Read<unsigned>(device, 0x44), path);
         Log(message);
     }
 }
@@ -504,7 +540,7 @@ bool AttachAvailability()
     auto* current = *slot;
     if (current == reinterpret_cast<void*>(&ObserveAvailability))
         return true;
-    if (current != Address(kCanFire) && !jc2::CallbackFrom(current, L"JC2IndependentTether.asi"))
+    if (!current)
         return false;
     nextCanFire.store(reinterpret_cast<CanFire>(current));
     return jc2::ReplaceCallback(slot, current, reinterpret_cast<void*>(&ObserveAvailability));
@@ -627,6 +663,17 @@ void TraceGrapple(const BYTE* owner, const BYTE* device, bool gameplayHooks)
     const unsigned allowed = !sample.confirmed ? 2u : unsigned(sample.allowed);
     const unsigned flags = mouse | canopy << 1 | flight << 2 | wire << 3 | allowed << 4 |
                            sample.active << 6 | sample.cancelled << 7 | unsigned(gameplayHooks) << 8;
+    static unsigned previousPhase{};
+    const bool pressed = phase == 2 && previousPhase != 2;
+    previousPhase = phase;
+    if (pressed && sample.confirmed && !sample.allowed && sample.active && sample.launchTick)
+    {
+        char denied[160];
+        std::snprintf(denied, sizeof(denied),
+                      "Grapple press denied: the shot fired %llu ms ago is still in flight (mode %u) with no wire.",
+                      now - sample.launchTick, sample.mode);
+        Log(denied);
+    }
     if (!trace.Sample(now, generation, phase, movement, sample.mode, flags))
         return;
 
@@ -784,10 +831,7 @@ bool AttachStepPhysics()
         auto& air = airSlots[i];
         auto** slot = reinterpret_cast<void**>(Address(air.slot));
         auto* current = *slot;
-        if (current != Address(air.native) &&
-            !jc2::CallbackFrom(current, L"JC2Wingsuit.asi") &&
-            !jc2::CallbackFrom(current, L"JC2Hoverboard.asi") &&
-            !jc2::CallbackFrom(current, L"JC2ParachuteMomentumFix.asi"))
+        if (!current)
             break;
         air.next.store(reinterpret_cast<AirUpdate>(current));
         if (!jc2::ReplaceCallback(slot, current, handlers[i]))
@@ -1584,6 +1628,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         // A wall launch can still have the previous grip's wire attached.
         availability.launchTick = Logging() && flight && mode != 5 ? now : 0;
         availability.wireTick = 0;
+        availability.flightSteps = 0;
     }
     pending = useTarget ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
@@ -2056,8 +2101,7 @@ bool AttachFireCallbacks()
     auto** update = reinterpret_cast<void**>(Address(kFireUpdateSlot));
     auto* const first = *start;
     auto* const tick = *update;
-    if ((first != Address(kFireStart) && !jc2::CallbackFrom(first, L"JC2IndependentTether.asi")) ||
-        (tick != Address(kFireUpdate) && !jc2::CallbackFrom(tick, L"JC2IndependentTether.asi")))
+    if (!first || !tick)
         return false;
     nextFireStart = first;
     nextFire = tick;
@@ -2312,7 +2356,7 @@ void __fastcall AfterPlayerAim(void* controller, void*)
         }
         Log("Waiting for JC2 to allow a grapple for Rico.");
     }
-    TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr);
+    TrackPlayer(owner, device, Read<const void*>(device, 0x128) != nullptr, MovementState(owner));
     if (stepOver)
         TryStepOver(owner, device);
     if (Logging())
@@ -2344,7 +2388,8 @@ void __fastcall AfterPlayerAim(void* controller, void*)
     }
 }
 
-bool SupportedAim(const void* aim)
+/// <summary>Returns true when the flight plugins have joined the player aim callback, or none are loaded.</summary>
+bool PreferredAim(const void* aim)
 {
     using FlightQuery = const void* const* (__cdecl*)();
     bool flightWaiting = false;
@@ -2357,18 +2402,7 @@ bool SupportedAim(const void* aim)
             return true;
         flightWaiting |= hooks != nullptr;
     }
-    if (flightWaiting)
-        return false;
-
-    MEMORY_BASIC_INFORMATION region{};
-    if (!VirtualQuery(aim, &region, sizeof(region)) || region.State != MEM_COMMIT ||
-        !(region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
-        return false;
-    const auto tether = GetModuleHandleW(L"JC2IndependentTether.asi");
-    if (tether)
-        return region.AllocationBase == tether;
-    const auto configurator = GetModuleHandleW(L"JC2AdvancedConfiguratorCore.dll");
-    return aim == Address(kPlayerAim) || (configurator && region.AllocationBase == configurator);
+    return !flightWaiting;
 }
 
 const BYTE* ReadyPlayer()
@@ -2394,18 +2428,19 @@ bool WaitForPlayer()
     auto* aim = Read<void*>(Address(kPlayerAimSlot));
     if (owner && owner == previousOwner && aim && aim == previousAim)
     {
-        if (SupportedAim(aim))
+        if (!liveSince)
+            liveSince = GetTickCount64();
+        // Join after the flight plugins when they are loaded, then chain to whatever holds the slot.
+        const bool late = GetTickCount64() - liveSince > 5000;
+        if (PreferredAim(aim) || late)
         {
             nextPlayerAim.store(reinterpret_cast<PlayerAim>(aim));
             if (jc2::ReplaceCallback(reinterpret_cast<void**>(Address(kPlayerAimSlot)), aim, reinterpret_cast<void*>(&AfterPlayerAim)))
+            {
+                if (late)
+                    Log("The flight callbacks did not join the player aim callback within 5 s. Chained to the current callback.");
                 return false;
-        }
-        if (!liveSince)
-            liveSince = GetTickCount64();
-        if (GetTickCount64() - liveSince > 5000)
-        {
-            Log("Grapple Aim Assist could not join the live player aim callback.");
-            return false;
+            }
         }
     }
     else
