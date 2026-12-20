@@ -12,7 +12,7 @@ Change the options in the in-game Mods menu or edit an existing legacy `JC2Grapp
 
 Set `RangeMultiplier` from `1` to `10` (default `1.5`). Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
 
-Enable **Diagnostic Logging** in the Mods menu or set `Logging=1` to create `JC2GrappleAimAssist.log` beside the game. Logging defaults to off.
+Enable **Diagnostic Logging** in the Mods menu or set `Logging=1` to create `GrappleAimAssist.log` beside the game. Logging defaults to off.
 
 ## Black Market Test
 
@@ -29,7 +29,7 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 3. Flick off the edge and stop farther from the roof. On foot, the wider margin should narrow after about one second. Also check that the assist lets go behind cover or when you aim at another target. Repeat while falling, under the parachute, on a wall and hanging beneath a roof. From each grip, fire at a retained ledge and then at a direct target behind it.
 4. Repeat with a stationary destructible and a moving vehicle. Check that the icon tracks each target and the hook attaches to it. Break or obscure a retained target and check that the icon releases.
 5. With a gun equipped, aim from an ally into empty sky. The spinning grapple icon should stay green on the ally. Aim from the ally to the ground and check that the icon and the gun crosshair follow stock aim.
-6. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `JC2GrappleAimAssist.log` if the game closes.
+6. While the grapple icon is held on a target, Alt-Tab away and back. Repeat after opening the pause menu. With logging enabled, save `GrappleAimAssist.log` if the game closes.
 7. Aim just past a nearby roof toward a building beyond grapple range. If the icon stays on the near roof, fire and check that the hook hits the roof. Repeat with a red or green target against empty sky to check the held icon's tint.
 
 8. Aim past a nearby roof or prop at reachable terrain while falling. Check the icon and hook go to the terrain. Tap Grapple before landing. Repeat at 2x and 10x range beyond normal reach.
@@ -39,11 +39,11 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 
 11. From the pause menu, set Grapple Range to 5 and resume. Check the log for "Applied saved settings" and that a distant roof is now reachable. Set it to 1 and check stock reach returns without a restart.
 12. Turn off Click on Miss, Step Over and Fixed Geometry from the pause menu and resume. Check empty-sky taps launch the hook, Move Forward no longer climbs a ledge and the icon no longer holds on walls. Turn them back on and check each returns.
-13. Turn Diagnostic Logging on mid-session and resume. Check `JC2GrappleAimAssist.log` gains new lines.
+13. Turn Diagnostic Logging on mid-session and resume. Check `GrappleAimAssist.log` gains new lines.
 14. With logging on, hold the icon on a distant roof edge 90 to 120 m away and fire. Repeat while standing, falling and under the parachute, and on a thin rail or pole. Each shot should attach. Check the log for a "Grapple hook hit" or "Grapple hook steered" line after each "retained aim" shot. Save the log if a line reads "Grapple hook missed the retained point".
 
 15. With logging on, close the parachute high above flat ground. Look straight down while the grapple icon is still empty and tap Grapple as you fall. Check the hook fires instead of a click and the log shows "Kept a stock grapple past the range". Repeat at a wall straight ahead and check the log line "Grapple hook hit ... from the stock aim point" or "missed the stock aim point" with its closest pass.
-16. If a grapple fired while falling does not attach, save `JC2GrappleAimAssist.log` and `JC2IndependentTether.log` straight away. The "First grapple" line now records Rico's velocity.
+16. If a grapple fired while falling does not attach, save `GrappleAimAssist.log` and `IndependentTether.log` straight away. The "First grapple" line now records Rico's velocity.
 17. With logging and Falling Control on, close the parachute high up and wait about one second until Rico tips into a skydive. Tap Grapple at a reachable surface just before and during the tip, then tap again. Save all JC2 logs if a shot does not fire. Check for "No wire observed before flight timeout ... Movement" and "Grapple press denied: the shot fired ... is still in flight".
 18. With Wingsuit, Parachute Improvements, Independent Tether and Panau Radio installed, check the log reaches "JC2 allowed grapple" after loading a save. A "did not join the player aim callback within 5 s" line means another mod hooked above the flight mods. Check aim assist still holds the icon.
 19. With logging on, sweep the aim across a cliff or roof 115 to 125 m away at 1.5x range, standing and while running backwards. Check the icon drops just inside the range edge instead of holding a point the hook cannot reach, and the log shows "past the grapple range". Fire at the furthest held point and check the wire attaches.

@@ -2474,7 +2474,7 @@ bool PreferredAim(const void* aim)
 {
     using FlightQuery = const void* const* (__cdecl*)();
     bool flightWaiting = false;
-    for (const auto* name : {L"JC2Wingsuit.asi", L"JC2ParachuteMomentumFix.asi"})
+    for (const auto* name : {L"Wingsuit.asi", L"ParachuteImprovements.asi"})
     {
         const auto module = GetModuleHandleW(name);
         const auto query = module ? reinterpret_cast<FlightQuery>(GetProcAddress(module, "JC2GetFlightHooksV1")) : nullptr;
@@ -2547,7 +2547,7 @@ extern "C" __declspec(dllexport) void __cdecl InitializeASI()
         return;
     end[1] = L'\0';
     wchar_t logPath[MAX_PATH];
-    if (swprintf_s(logPath, L"%lsJC2GrappleAimAssist.log", path) < 0 ||
+    if (swprintf_s(logPath, L"%lsGrappleAimAssist.log", path) < 0 ||
         swprintf_s(audioArchive, L"%lsarchives_win32\\pc0.arc", path) < 0)
         return;
     wchar_t ini[MAX_PATH];

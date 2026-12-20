@@ -4,7 +4,7 @@
   "name": "Grapple Aim Assist",
   "section": "GrappleAimAssist",
   "legacy": "JC2GrappleAimAssist.ini",
-  "asi": "JC2GrappleAimAssist.asi",
+  "asi": "GrappleAimAssist.asi",
   "frameworkVersion": "0.11.0",
   "settings": [
     {"key":"RangeMultiplier","label":"Grapple Range","default":"1.5","description":"Multiplier on the stock maximum grapple distance. The other aim-assist features still apply at 1.","group":"Grapple","control":"slider","min":1,"max":10,"step":0.5,"apply":"resume"},

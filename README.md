@@ -1,4 +1,4 @@
-# JC2 Grapple Aim Assist
+# Grapple Aim Assist
 
 ![Grapple Aim Assist](artwork/cover.png)
 

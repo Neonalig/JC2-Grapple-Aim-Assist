@@ -1,7 +1,6 @@
 {
-  "package": "JC2GrappleAimAssist",
   "requires": {
-    "JC2 Asset Composition": ">=0.7.18"
+    "Asset Composition": ">=0.27.3"
   },
   "category": "Grappling Hook",
   "description": "Keep the grapple on a target as the crosshair moves past its edge.",
