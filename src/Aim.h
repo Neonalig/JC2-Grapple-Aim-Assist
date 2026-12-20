@@ -315,6 +315,24 @@ inline float CarryReach(Point velocity, Point direction, float flight)
     return carry > 0 && std::isfinite(carry) ? carry : 0.0f;
 }
 
+/// <summary>Hook speed observed in flight, in m/s.</summary>
+constexpr float kHookSpeed = 180.0f;
+/// <summary>Metres a retained point keeps inside the live grapple range.</summary>
+constexpr float kRangeMargin = 1.0f;
+
+/// Returns whether a retained point stays within the grapple range when the hook lands.
+/// <remarks>delta runs from Rico to the point and velocity is Rico's, in m/s. Rico moving away during the hook's
+/// flight lengthens the shot; moving closer is not credited.</remarks>
+inline bool WithinRange(Point delta, Point velocity, float range)
+{
+    const float distance = std::sqrt(Dot(delta, delta));
+    if (!(distance > 0.0f) || !std::isfinite(distance))
+        return false;
+    const float receding = -Dot(velocity, delta) / distance;
+    const float landing = distance + (receding > 0.0f ? receding * distance / kHookSpeed : 0.0f);
+    return landing <= range - kRangeMargin;
+}
+
 /// Expresses a hit distance along ray as a fraction of a fixed step length.
 /// <remarks>Moves the ray origin forward when the hit lies beyond the step, keeping origin + direction * length * fraction
 /// on the hit.</remarks>

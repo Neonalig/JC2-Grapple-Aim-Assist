@@ -167,4 +167,9 @@ int main()
     if (CarryReach({0, -40, 0}, {0, -1, 0}, 1.8f) != 72.0f || CarryReach({0, -40, 0}, {1, 0, 0}, 1.8f) != 0.0f ||
         CarryReach({0, -40, 0}, {0, 1, 0}, 1.8f) != 0.0f)
         return 29;
+    // 118 m is inside 120 m standing still or closing, but not when Rico recedes at 30 m/s for the 0.66 s flight.
+    if (!WithinRange({0, 0, 118}, {0, 0, 0}, 120) || WithinRange({0, 0, 119.5f}, {0, 0, 0}, 120) ||
+        !WithinRange({0, 0, 118}, {0, 0, 30}, 120) || WithinRange({0, 0, 118}, {0, 0, -30}, 120) ||
+        WithinRange({0, 0, 0}, {0, 0, 0}, 120))
+        return 30;
 }

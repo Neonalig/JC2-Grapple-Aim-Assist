@@ -207,6 +207,10 @@ std::atomic<bool> stepOver{true};
 wchar_t audioArchive[MAX_PATH];
 std::atomic<std::uint64_t> queuedClick{};
 std::atomic<float> rangeMultiplier{1.5f};
+/// <remarks>Tick of the last CGrapplingHook collision step, which runs every update while a hook flies.</remarks>
+std::atomic<ULONGLONG> lastHookStep{};
+/// <remarks>Milliseconds mode 10 may wait with no hook step and no wire before the shot is released.</remarks>
+constexpr ULONGLONG kLostHookMs = 250;
 std::atomic<float> generalScale{1.0f};
 std::atomic<float> flickScale{1.0f};
 std::array<std::atomic<bool>, 3> allowedTargets{{{true}, {true}, {true}}};
@@ -398,6 +402,8 @@ struct Availability
     ULONGLONG lastGrapple{}, flightUntil{};
     ULONGLONG launchTick{}, wireTick{};
     unsigned mode{}, active{}, cancelled{};
+    /// <remarks>Tick of the last first shot, cleared once its wire forms or the shot is released.</remarks>
+    ULONGLONG fired{};
     std::array<unsigned, 4> flightPath{};
     unsigned flightSteps{};
 
@@ -514,10 +520,31 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     AcquireSRWLockExclusive(&shotLock);
     const bool local = availability.owner && generation == playerGeneration.load() &&
                        character == availability.owner + 0xf0;
+    ULONGLONG stuck{}, quiet{};
     if (local)
     {
+        const auto now = GetTickCount64();
+        // A hook lost in flight leaves mode 10 waiting out the full flight timeout, refusing every press.
+        if (action && availability.fired && Read<unsigned>(action, 0x38) == 10 && Read<BYTE>(action, 0x31) &&
+            !Read<BYTE>(action, 0x33))
+        {
+            if (availability.device && Read<const void*>(availability.device, 0x128))
+                availability.fired = 0;
+            else
+            {
+                const auto step = lastHookStep.load();
+                const auto since = step > availability.fired ? step : availability.fired;
+                if (now >= since + kLostHookMs)
+                {
+                    Write(action, 0x33, BYTE{1});
+                    stuck = now - availability.fired;
+                    quiet = now - since;
+                    availability.fired = 0;
+                }
+            }
+        }
         availability.allowed = allowed;
-        availability.confirmed = GetTickCount64();
+        availability.confirmed = now;
         if (Logging() && action)
         {
             availability.mode = Read<unsigned>(action, 0x38);
@@ -526,6 +553,14 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
         }
     }
     ReleaseSRWLockExclusive(&shotLock);
+    if (stuck)
+    {
+        char message[160];
+        std::snprintf(message, sizeof(message),
+                      "Released a grapple shot with no hook in flight and no wire. Fired %llu ms ago, no hook step for %llu ms.",
+                      stuck, quiet);
+        Log(message);
+    }
     if (local && Logging())
     {
         const jc2::HandlerScope result(allowed ? "GrappleAimAssist::GrappleAllowed" :
@@ -974,6 +1009,14 @@ float ConfiguredRange(const BYTE* owner)
     return jc2::PlayerGrappleRange(owner).base * rangeMultiplier;
 }
 
+/// Returns whether the hook can still attach at point given Rico's motion during its flight.
+bool InGrappleRange(const BYTE* owner, Point point)
+{
+    const auto range = jc2::PlayerGrappleRange(owner);
+    const float live = range.live ? *range.live : ConfiguredRange(owner);
+    return grapple::WithinRange(point - Read<Point>(owner, 0x18c), frame.velocity, live);
+}
+
 /// Continues the captured aim ray from its native limit to the configured grapple reach.
 void FindExtendedHit()
 {
@@ -1092,6 +1135,9 @@ bool ProbeRetained(ULONGLONG now, Contact& contact, float& fraction, PhysicsAnch
         if (!target || !(*target == frame.retained.target.link))
             return false;
     }
+    reason = "past the grapple range";
+    if (!InGrappleRange(frame.owner, current.point))
+        return false;
     reason = "physics body unavailable";
     if (frame.retained.physicsBody && !CapturePhysicsAnchor(probe, current, physics))
         return false;
@@ -1349,6 +1395,12 @@ unsigned __fastcall ShowGrappleReticle(void* device, void*)
         if (grapple::PreferRetained(normal) && !frame.retained.mode)
         {
             frame.retained = ExtendedAnchor(device, normal, reason);
+            // The extended ray reaches past the range so the native reticle judges the edge; keep a margin for flight.
+            if (frame.retained.mode && !InGrappleRange(owner, frame.extended.contact.point))
+            {
+                frame.retained = {};
+                reason = "past the grapple range";
+            }
             static ULONGLONG nextExtendedLog{};
             if (Logging() && now >= nextExtendedLog)
             {
@@ -1625,6 +1677,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     {
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
+        availability.fired = miss ? 0 : now;
         // A wall launch can still have the previous grip's wire attached.
         availability.launchTick = Logging() && flight && mode != 5 ? now : 0;
         availability.wireTick = 0;
@@ -1882,6 +1935,8 @@ bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float s
 {
     const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
     const bool result = cast(world, ray, start, limit, hit, collector, mask, mode, group);
+    if (Read<const BYTE*>(hook) == Address(kGrapplingHook))
+        lastHookStep.store(GetTickCount64());
     if (!homingArmed.load() || Read<const BYTE*>(hook) != Address(kGrapplingHook))
         return result;
     const jc2::HandlerScope handler("GrappleAimAssist::HookCast");
