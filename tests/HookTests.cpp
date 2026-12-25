@@ -130,6 +130,25 @@ bool TestAvailability(BYTE* memory)
     nextFire = reinterpret_cast<void*>(&NativeTick);
     BYTE action[0x40]{};
     action[0x31] = 1;
+    Write(action, 0x38, 10u);
+    const auto now = GetTickCount64();
+    availability.fired = now - 750;
+    availability.flightUntil = availability.fired + 1800;
+    if (!ObserveAvailability(action, nullptr, character) || action[0x33] ||
+        availability.HookLost(availability.fired + 250) ||
+        availability.HookLost(availability.flightUntil - 1) || !availability.HookLost(availability.flightUntil))
+        return false;
+    availability.lastHookStep = now - 250;
+    if (availability.HookLost(now - 1) || !ObserveAvailability(action, nullptr, character) ||
+        !action[0x33] || availability.fired)
+        return false;
+    action[0x33] = 0;
+    availability.fired = now - 750;
+    TrackPlayer(owner, device, true);
+    if (availability.fired || !ObserveAvailability(action, nullptr, character) || action[0x33])
+        return false;
+    Write(action, 0x38, 0u);
+    ObserveAvailability(nullptr, nullptr, character);
     const auto* reference = character;
     for (unsigned tick = 0; tick < 120; ++tick)
     {

@@ -210,9 +210,7 @@ std::atomic<bool> stepOver{true};
 wchar_t audioArchive[MAX_PATH];
 std::atomic<std::uint64_t> queuedClick{};
 std::atomic<float> rangeMultiplier{1.5f};
-/// <remarks>Tick of the last CGrapplingHook collision step, which runs every update while a hook flies.</remarks>
-std::atomic<ULONGLONG> lastHookStep{};
-/// <remarks>Milliseconds mode 10 may wait with no hook step and no wire before the shot is released.</remarks>
+/// <remarks>Maximum gap between collision steps after launch, in milliseconds.</remarks>
 constexpr ULONGLONG kLostHookMs = 250;
 std::atomic<float> generalScale{1.0f};
 std::atomic<float> flickScale{1.0f};
@@ -406,9 +404,15 @@ struct Availability
     ULONGLONG launchTick{}, wireTick{};
     unsigned mode{}, active{}, cancelled{};
     /// <remarks>Tick of the last first shot, cleared once its wire forms or the shot is released.</remarks>
-    ULONGLONG fired{};
+    ULONGLONG fired{}, lastHookStep{};
     std::array<unsigned, 4> flightPath{};
     unsigned flightSteps{};
+
+    bool HookLost(ULONGLONG now) const
+    {
+        // The launch animation can take longer than the gap between collision steps.
+        return fired && (lastHookStep ? now >= lastHookStep + kLostHookMs : now >= flightUntil);
+    }
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
     // between them without granting permission to assist another shot.
@@ -501,6 +505,7 @@ void TrackPlayer(const BYTE* owner, const BYTE* device, bool activeWire = false,
     if (activeWire && owner && device)
     {
         availability.flightUntil = 0;
+        availability.fired = 0;
         availability.lastGrapple = now;
     }
     ReleaseSRWLockExclusive(&shotLock);
@@ -533,17 +538,12 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
         {
             if (availability.device && Read<const void*>(availability.device, 0x128))
                 availability.fired = 0;
-            else
+            else if (availability.HookLost(now))
             {
-                const auto step = lastHookStep.load();
-                const auto since = step > availability.fired ? step : availability.fired;
-                if (now >= since + kLostHookMs)
-                {
-                    Write(action, 0x33, BYTE{1});
-                    stuck = now - availability.fired;
-                    quiet = now - since;
-                    availability.fired = 0;
-                }
+                Write(action, 0x33, BYTE{1});
+                stuck = now - availability.fired;
+                quiet = availability.lastHookStep ? now - availability.lastHookStep : 0;
+                availability.fired = 0;
             }
         }
         availability.allowed = allowed;
@@ -560,7 +560,8 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
     {
         char message[160];
         std::snprintf(message, sizeof(message),
-                      "Released a grapple shot with no hook in flight and no wire. Fired %llu ms ago, no hook step for %llu ms.",
+                      quiet ? "Released a lost grapple after %llu ms. Last hook step %llu ms ago."
+                            : "Released a grapple after %llu ms without a launch or wire.",
                       stuck, quiet);
         Log(message);
     }
@@ -1703,6 +1704,9 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
         availability.fired = miss ? 0 : now;
+        availability.lastHookStep = 0;
+        homing = {};
+        homingArmed.store(false);
         // A wall launch can still have the previous grip's wire attached.
         availability.launchTick = Logging() && flight && mode != 5 ? now : 0;
         availability.wireTick = 0;
@@ -1960,9 +1964,13 @@ bool __fastcall HookCast(void* world, void*, const BYTE* hook, Ray* ray, float s
 {
     const auto cast = reinterpret_cast<Cast>(Address(kCastRay));
     const bool result = cast(world, ray, start, limit, hit, collector, mask, mode, group);
-    if (Read<const BYTE*>(hook) == Address(kGrapplingHook))
-        lastHookStep.store(GetTickCount64());
-    if (!homingArmed.load() || Read<const BYTE*>(hook) != Address(kGrapplingHook))
+    if (Read<const BYTE*>(hook) != Address(kGrapplingHook))
+        return result;
+    AcquireSRWLockExclusive(&shotLock);
+    if (availability.fired && Read<const BYTE*>(hook, 0xe4) == availability.owner)
+        availability.lastHookStep = GetTickCount64();
+    ReleaseSRWLockExclusive(&shotLock);
+    if (!homingArmed.load())
         return result;
     const jc2::HandlerScope handler("GrappleAimAssist::HookCast");
     AcquireSRWLockShared(&shotLock);
