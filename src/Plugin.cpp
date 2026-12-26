@@ -212,6 +212,7 @@ std::atomic<std::uint64_t> queuedClick{};
 std::atomic<float> rangeMultiplier{1.5f};
 /// <remarks>Maximum gap between collision steps after launch, in milliseconds.</remarks>
 constexpr ULONGLONG kLostHookMs = 250;
+constexpr ULONGLONG kFirstStepMs = 400;
 std::atomic<float> generalScale{1.0f};
 std::atomic<float> flickScale{1.0f};
 std::array<std::atomic<bool>, 3> allowedTargets{{{true}, {true}, {true}}};
@@ -404,14 +405,18 @@ struct Availability
     ULONGLONG launchTick{}, wireTick{};
     unsigned mode{}, active{}, cancelled{};
     /// <remarks>Tick of the last first shot, cleared once its wire forms or the shot is released.</remarks>
-    ULONGLONG fired{}, lastHookStep{};
+    ULONGLONG fired{}, resolved{}, lastHookStep{};
     std::array<unsigned, 4> flightPath{};
     unsigned flightSteps{};
 
     bool HookLost(ULONGLONG now) const
     {
-        // The launch animation can take longer than the gap between collision steps.
-        return fired && (lastHookStep ? now >= lastHookStep + kLostHookMs : now >= flightUntil);
+        if (!fired)
+            return false;
+        if (lastHookStep)
+            return now >= lastHookStep + kLostHookMs;
+        // Start the first-step deadline at the native launch cue, after the animation delay.
+        return now >= flightUntil || (resolved && now >= resolved + kFirstStepMs);
     }
 
     // Firing, impact and reeling span different jobs. Keep the hooks resident
@@ -543,6 +548,10 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
                 Write(action, 0x33, BYTE{1});
                 stuck = now - availability.fired;
                 quiet = availability.lastHookStep ? now - availability.lastHookStep : 0;
+                if (clickOnMiss && !quiet)
+                    queuedClick.store((std::uint64_t{availability.focus} << 32) | GetTickCount());
+                availability.launchTick = 0;
+                availability.flightUntil = 0;
                 availability.fired = 0;
             }
         }
@@ -561,7 +570,7 @@ bool __fastcall ObserveAvailability(void* action, void*, const void* character)
         char message[160];
         std::snprintf(message, sizeof(message),
                       quiet ? "Released a lost grapple after %llu ms. Last hook step %llu ms ago."
-                            : "Released a grapple after %llu ms without a launch or wire.",
+                            : "Released a grapple after %llu ms without a hook step or wire.",
                       stuck, quiet);
         Log(message);
     }
@@ -1313,6 +1322,41 @@ void ApplyRange(const BYTE* owner)
     }
 }
 
+float CheckWireLength(float squared, float limit, float base, float range)
+{
+    // The device checks squared endpoint distance independently of the projectile range.
+    if (base > 0 && range > base && limit >= base * base && squared > limit && squared <= range * range)
+        return limit;
+    return squared;
+}
+
+float __fastcall WireDistance(const void* wire, void*)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::WireDistance");
+    using Distance = float(__thiscall*)(const void*);
+    const float squared = reinterpret_cast<Distance>(Address(0x779470))(wire);
+    const auto* owner = LocalPlayer();
+    const auto* device = PlayerDevice(owner);
+    if (!device || Read<const void*>(device, 0x128) != wire)
+        return squared;
+    const auto [base, live] = jc2::PlayerGrappleRange(owner);
+    const float limit = Read<float>(device, 0x10c);
+    const float checked = CheckWireLength(squared, limit, base, live ? *live : base);
+    if (Logging() && squared > limit)
+    {
+        static std::atomic<const void*> last{};
+        if (last.exchange(wire) != wire)
+        {
+            char message[160];
+            std::snprintf(message, sizeof(message), "Wire %.1f m, device limit %.1f m, hook range %.1f m. %s",
+                          std::sqrt(squared), std::sqrt(limit), live ? *live : base,
+                          checked == squared ? "Used the stock check." : "Kept the extended wire.");
+            Log(message);
+        }
+    }
+    return checked;
+}
+
 /// Sets the hook range when a grapple action finishes, keeping the configured multiplier for the local player.
 /// <remarks>Gameplay thread only. Replaces the stock call that restores the unscaled range. The hook update retracts an
 /// attached hook farther from Rico than this range, so the stock value cut wires anchored past it.</remarks>
@@ -1324,13 +1368,29 @@ void __fastcall FinishHookRange(BYTE* hook, void*, float base)
     const float range = local ? base * rangeMultiplier.load() : base;
     using SetRange = void(__thiscall*)(BYTE*, float);
     reinterpret_cast<SetRange>(Address(kSetHookRange))(hook, range);
+    if (local)
+    {
+        AcquireSRWLockExclusive(&shotLock);
+        const bool aborted = availability.owner == owner && availability.fired && !availability.resolved &&
+            !availability.lastHookStep && availability.device && !Read<const void*>(availability.device, 0x128);
+        if (aborted)
+        {
+            availability.fired = availability.launchTick = availability.flightUntil = 0;
+            if (clickOnMiss)
+                queuedClick.store((std::uint64_t{availability.focus} << 32) | GetTickCount());
+        }
+        ReleaseSRWLockExclusive(&shotLock);
+        if (aborted)
+            Log("The grapple action ended before the launch cue.");
+    }
     if (local && Logging())
     {
-        const auto offset = Read<Point>(hook, 0x60) - Read<Point>(owner, 0x18c);
+        const auto* device = PlayerDevice(owner);
         char message[160];
         std::snprintf(message, sizeof(message),
-                      "Grapple action finished. Hook range %.1f m instead of the stock %.1f m, hook %.1f m from Rico.",
-                      range, base, std::sqrt(grapple::Dot(offset, offset)));
+                      "Grapple action finished. Hook range %.1f m instead of the stock %.1f m. Wire %p, device limit %.1f m.",
+                      range, base, device ? Read<const void*>(device, 0x128) : nullptr,
+                      device ? std::sqrt(Read<float>(device, 0x10c)) : 0.0f);
         Log(message);
     }
 }
@@ -1704,6 +1764,7 @@ void __fastcall StartFire(void* action, void*, const void* reference)
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
         availability.fired = miss ? 0 : now;
+        availability.resolved = 0;
         availability.lastHookStep = 0;
         homing = {};
         homingArmed.store(false);
@@ -1864,6 +1925,10 @@ void __fastcall ResolveGrapple(void* device, void*)
     const jc2::HandlerScope handler("GrappleAimAssist::ResolveGrapple");
     using Resolve = void(__thiscall*)(void*);
     const auto resolve = reinterpret_cast<Resolve>(Address(0x76f1d0));
+    AcquireSRWLockExclusive(&shotLock);
+    if (availability.fired && availability.device == device && !availability.resolved)
+        availability.resolved = GetTickCount64();
+    ReleaseSRWLockExclusive(&shotLock);
     if (device != shotDevice || !shotTarget)
     {
         resolve(device);
@@ -2146,6 +2211,7 @@ auto& GameplayPatches()
         RedirectCall(0x61e197, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(kHookCollision, kCastRay, reinterpret_cast<Hook>(&HookCollision)),
         RedirectCall(kFinishRange, kSetHookRange, reinterpret_cast<Hook>(&FinishHookRange)),
+        RedirectCall(0x841536, 0x779470, reinterpret_cast<Hook>(&WireDistance)),
         {0x61d71f, reinterpret_cast<Hook>(&ShotLoadEdx), 0xe8, {0x8b, 0x96, 0x34, 0x0a, 0, 0}, 6},
         {0x61d771, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},
         {0x61d8a4, reinterpret_cast<Hook>(&ShotLoadEax), 0xe8, {0x8b, 0x86, 0x34, 0x0a, 0, 0}, 6},

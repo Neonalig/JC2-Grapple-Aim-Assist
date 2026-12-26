@@ -138,6 +138,21 @@ bool TestAvailability(BYTE* memory)
         availability.HookLost(availability.fired + 250) ||
         availability.HookLost(availability.flightUntil - 1) || !availability.HookLost(availability.flightUntil))
         return false;
+    availability.resolved = now - 399;
+    if (availability.HookLost(now) || !availability.HookLost(now + 1))
+        return false;
+    availability.lastHookStep = now;
+    if (availability.HookLost(now + 1))
+        return false;
+    availability.lastHookStep = 0;
+    availability.resolved = now - 400;
+    clickOnMiss = true;
+    if (!ObserveAvailability(action, nullptr, character) || !action[0x33] || availability.fired ||
+        availability.flightUntil || !queuedClick.exchange(0))
+        return false;
+    action[0x33] = 0;
+    availability.fired = now - 750;
+    availability.flightUntil = availability.fired + 1800;
     availability.lastHookStep = now - 250;
     if (availability.HookLost(now - 1) || !ObserveAvailability(action, nullptr, character) ||
         !action[0x33] || availability.fired)
@@ -406,8 +421,43 @@ int ProfileHooks(unsigned workers)
 
 int main(int argc, char** argv)
 {
+    for (float distance : {93.7f, 107.f, 114.f, 120.f})
+    {
+        const float squared = distance * distance;
+        if (CheckWireLength(squared, 8100, 80, 120) != 8100 ||
+            CheckWireLength(squared, 8100, 80, 80) != squared ||
+            CheckWireLength(squared, 400, 80, 120) != squared)
+            return 30;
+    }
+    if (CheckWireLength(14641, 8100, 80, 120) != 14641 || CheckWireLength(100, 8100, 80, 120) != 100)
+        return 31;
     if (argc == 3 && std::strcmp(argv[1], "--profile") == 0)
         return ProfileHooks(std::stoul(argv[2]));
+    if (argc == 2)
+    {
+        HANDLE file = CreateFileA(argv[1], GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return 32;
+        HANDLE mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr);
+        CloseHandle(file);
+        if (!mapping)
+            return 33;
+        image = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+        CloseHandle(mapping);
+        if (!image)
+            return 34;
+        bool matches = true;
+        for (const auto& patch : GameplayPatches())
+            if (std::memcmp(Address(patch.va), patch.expected.data(), patch.size))
+            {
+                std::printf("Unexpected code at %08lX\n", patch.va);
+                matches = false;
+            }
+        UnmapViewOfFile(image);
+        image = nullptr;
+        if (!matches)
+            return 35;
+    }
     std::array<BYTE, 0xb00> owner{};
     std::array<BYTE, 0x200> entry{};
     Sensor stock{}, alternative{};
