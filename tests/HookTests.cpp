@@ -41,6 +41,58 @@ bool __fastcall NativeTick(void*, void*, const void*, void*, float)
     return false;
 }
 
+bool TestSwimLaunch()
+{
+    Write(Address(0x1196f34), 0, 0x86u);
+    Write(Address(0x1196bbc), 0, 0x87u);
+    Write(Address(0x1196c4c), 0, 0x88u);
+    Write(Address(0x11965b4), 0, 0x89u);
+    Write(Address(0x11969b8), 0, 0x8au);
+    Write(Address(0x1196c34), 0, 0x8bu);
+    BYTE device[0x220]{};
+    if (SwimTarget(device, 0x88))
+        return false;
+    Write(device, 0x44, 3u);
+    if (!SwimTarget(device, 0x86) || !SwimTarget(device, 0x87) || !SwimTarget(device, 0x88) ||
+        SwimTarget(device, 0x8b) || SwimTarget(device, 0x22) || SwimTarget(device, 0))
+        return false;
+    Write(device, 0x128, &device[0]);
+    if (SwimTarget(device, 0x88))
+        return false;
+    BYTE action[0x50]{}, player{};
+    Availability shot{&player, device};
+    shot.stockAction = action;
+    shot.fired = 100;
+    action[0x31] = 1;
+    Write(action, 0x38, 4u);
+    if (!shot.StockCue(action, &player) || shot.StockCue(action + 1, &player) || shot.StockCue(action, device))
+        return false;
+    action[0x33] = 1;
+    if (shot.StockCue(action, &player))
+        return false;
+    action[0x33] = 0;
+    shot.resolved = 180;
+    if (shot.StockCue(action, &player))
+        return false;
+    shot.resolved = 0;
+    Write(action, 0x38, 10u);
+    if (shot.StockCue(action, &player))
+        return false;
+    Write(action, 0x38, 4u);
+    shot.fired = 0;
+    if (shot.StockCue(action, &player))
+        return false;
+    // A 46 m shot lost the device target during a turn, then reacquired it at 359 ms.
+    return SwimCue(Swimming(0x8a), false, 15, false) == TurnCue::Wait &&
+           SwimCue(Swimming(0x89), true, 240, true) == TurnCue::Wait &&
+           SwimCue(Swimming(0x88), true, 359, true) == TurnCue::Native &&
+           SwimCue(Swimming(0x88), true, 359, false) == TurnCue::Cancel &&
+           SwimCue(Swimming(0x89), true, 450, true) == TurnCue::Cancel &&
+           SwimCue(Swimming(0x88), true, 451, true) == TurnCue::Cancel &&
+           SwimCue(Swimming(0x8b), true, 20, true) == TurnCue::Cancel &&
+           SwimCue(Swimming(0x22), false, 20, true) == TurnCue::Native;
+}
+
 bool TestGrappleTrace()
 {
     GrappleTrace trace;
@@ -355,7 +407,7 @@ bool TestPatchRestore()
         gameplayHooks = SetGameplayHooks(true);
         passed = passed && gameplayHooks && PauseAssist() && heldByScheduler && !gameplayHooks &&
                  !fireEnabled && ResumeAssist() && !heldByScheduler && !gameplayHooks;
-        passed = passed && TestGrappleTrace() && TestAvailability(memory) && TestFlightPath();
+        passed = passed && TestSwimLaunch() && TestGrappleTrace() && TestAvailability(memory) && TestFlightPath();
         auto** start = reinterpret_cast<void**>(Address(kFireStartSlot));
         auto** tick = reinterpret_cast<void**>(Address(kFireUpdateSlot));
         *start = Address(kFireStart);

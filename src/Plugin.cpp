@@ -406,8 +406,16 @@ struct Availability
     unsigned mode{}, active{}, cancelled{};
     /// <remarks>Tick of the last first shot, cleared once its wire forms or the shot is released.</remarks>
     ULONGLONG fired{}, resolved{}, lastHookStep{};
+    const void* stockAction{};
+    bool turning{};
     std::array<unsigned, 4> flightPath{};
     unsigned flightSteps{};
+
+    bool StockCue(const void* action, const BYTE* player) const
+    {
+        return action && stockAction == action && owner == player && fired && !resolved && !lastHookStep &&
+               Read<unsigned>(action, 0x38) == 4 && Read<BYTE>(action, 0x31) && !Read<BYTE>(action, 0x33);
+    }
 
     bool HookLost(ULONGLONG now) const
     {
@@ -1758,12 +1766,16 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     const bool useTarget = retained && firstShot && shot.origin.Accepts(mode);
     // The fire action can finish before the first impact creates a wire.
     const auto flight = firstShot && !miss ? jc2::PlayerGrappleRange(owner).FlightTimeout() : 0u;
+    const auto* device = PlayerDevice(owner);
     AcquireSRWLockExclusive(&shotLock);
     if (firstShot && availability.owner == owner)
     {
         availability.lastGrapple = GetTickCount64();
         availability.flightUntil = now + flight;
         availability.fired = miss ? 0 : now;
+        availability.stockAction = !useTarget && mode != 5 && device && device == availability.device &&
+                                   Read<unsigned>(device, 0x44) ? action : nullptr;
+        availability.turning = false;
         availability.resolved = 0;
         availability.lastHookStep = 0;
         homing = {};
@@ -1775,7 +1787,6 @@ void __fastcall StartFire(void* action, void*, const void* reference)
     }
     pending = useTarget ? PendingShot{action, shot, now} : PendingShot{};
     ReleaseSRWLockExclusive(&shotLock);
-    const auto* device = PlayerDevice(owner);
     if (firstShot && miss && shot.origin.Accepts(mode) && device == shot.device && !Read<unsigned>(device, 0x44))
     {
         // UpdateFire runs the game's normal cancelled-action cleanup before the launch cue.
@@ -1830,6 +1841,83 @@ void ClearPending(const PendingShot& armed)
     ReleaseSRWLockExclusive(&shotLock);
 }
 
+enum class SwimState { Other, Surface, Turning };
+
+SwimState Swimming(unsigned movement)
+{
+    if (!movement)
+        return SwimState::Other;
+    if (movement == Read<unsigned>(Address(0x11965b4)) || movement == Read<unsigned>(Address(0x11969b8)))
+        return SwimState::Turning;
+    if (movement == Read<unsigned>(Address(0x1196f34)) || movement == Read<unsigned>(Address(0x1196bbc)) ||
+        movement == Read<unsigned>(Address(0x1196c4c)))
+        return SwimState::Surface;
+    return SwimState::Other;
+}
+
+bool SwimTarget(const BYTE* device, unsigned movement)
+{
+    return device && !Read<const void*>(device, 0x128) && Read<unsigned>(device, 0x44) &&
+           Swimming(movement) != SwimState::Other;
+}
+
+// The close-range full-body animation rejects swimmers. JC2 can still fire with the upper body.
+bool __fastcall UseUpperBody(const BYTE* character, void*)
+{
+    const jc2::HandlerScope handler("GrappleAimAssist::UseUpperBody");
+    using Native = bool(__thiscall*)(const BYTE*);
+    if (reinterpret_cast<Native>(Address(0x88b250))(character))
+        return true;
+    const auto* owner = LocalPlayer();
+    if (!fireEnabled.load() || !owner || character != owner + 0xf0)
+        return false;
+    if (!SwimTarget(PlayerDevice(owner), MovementState(owner)))
+        return false;
+    Log("Using the upper-body grapple for a close target while swimming.");
+    return true;
+}
+
+enum class TurnCue { Native, Wait, Cancel };
+
+TurnCue SwimCue(SwimState state, bool waiting, ULONGLONG age, bool target)
+{
+    if (!waiting && state != SwimState::Turning)
+        return TurnCue::Native;
+    if (age >= 450 || state == SwimState::Other)
+        return TurnCue::Cancel;
+    // The device can lose its aim during a turn. Require a current target once the turn finishes.
+    if (state == SwimState::Turning)
+        return TurnCue::Wait;
+    return target ? TurnCue::Native : TurnCue::Cancel;
+}
+
+bool WaitForSwimTurn(void* action, const BYTE* owner, const BYTE* device, ULONGLONG fired, DWORD focus, bool waiting)
+{
+    if (owner != LocalPlayer() || !device || device != PlayerDevice(owner) || Read<const void*>(device, 0x128))
+        return false;
+    const auto state = Swimming(MovementState(owner));
+    if (!waiting && state != SwimState::Turning)
+        return false;
+    const auto cue = ActiveFocus(focus)
+        ? SwimCue(state, waiting, GetTickCount64() - fired, Read<unsigned>(device, 0x44) != 0)
+        : TurnCue::Cancel;
+    AcquireSRWLockExclusive(&shotLock);
+    const bool current = availability.fired == fired && availability.device == device && availability.StockCue(action, owner);
+    if (current)
+        availability.turning = cue == TurnCue::Wait;
+    ReleaseSRWLockExclusive(&shotLock);
+    if (!current)
+        return false;
+    if (cue == TurnCue::Cancel)
+    {
+        Write(action, 0x33, BYTE{1});
+        Log("Cancelled a grapple after a swim turn timed out or lost its target or focus.");
+    }
+    else if (!waiting)
+        Log("Waiting for Rico to finish turning in the water before firing the grapple.");
+    return cue == TurnCue::Wait;
+}
+
 bool __fastcall UpdateFire(void* action, void*, const void* reference, void* input, float dt)
 {
     const jc2::HandlerScope handler("GrappleAimAssist::UpdateFire");
@@ -1842,11 +1930,19 @@ bool __fastcall UpdateFire(void* action, void*, const void* reference, void* inp
     if (!owner || shotOwner == owner)
         return native(action, reference, input, dt);
 
+    const auto now = GetTickCount64();
     AcquireSRWLockExclusive(&shotLock);
     if (availability.owner == owner && action && (pending.action == action || Read<BYTE>(action, 0x31)))
-        availability.lastGrapple = GetTickCount64();
+        availability.lastGrapple = now;
     const auto armed = pending;
+    const bool stockCue = availability.StockCue(action, owner);
+    const auto fired = availability.fired;
+    const auto* device = availability.device;
+    const auto focus = availability.focus;
+    const bool waiting = availability.turning;
     ReleaseSRWLockExclusive(&shotLock);
+    if (stockCue && WaitForSwimTurn(action, owner, device, fired, focus, waiting))
+        return false;
     const auto& shot = armed.target;
     if (armed.action != action || shot.owner != owner)
         return native(action, reference, input, dt);
@@ -2205,6 +2301,7 @@ auto& GameplayPatches()
         RedirectCall(0xa39b57, 0xa9fb10, reinterpret_cast<Hook>(&PositionGrappleSprite)),
         {0x764d39, reinterpret_cast<Hook>(&ReticleLoad), 0xe8, {0x8b, 0xb6, 0x84, 1, 0, 0}, 6},
         {0x76f242, reinterpret_cast<Hook>(&ResolverLoad), 0xe8, {0x8b, 0x9e, 0x84, 1, 0, 0}, 6},
+        RedirectCall(0x61d949, 0x88b250, reinterpret_cast<Hook>(&UseUpperBody)),
         RedirectCall(0x61d9e3, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61de4b, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
         RedirectCall(0x61e009, 0x76f1d0, reinterpret_cast<Hook>(&ResolveGrapple)),
