@@ -1,8 +1,8 @@
 # Install
 
-Install Asset Composition 0.11.0 or later. Open **Mods** in the main or pause menu, choose this mod and change settings. Changes apply when you resume. For manual installation, extract the game files beside JustCause2.exe, skipping the fomod folder. Settings are saved per profile.
+Install [Asset Composition](https://github.com/Neonalig/JC2-Asset-Composition). Open **Mods** in the main or pause menu, choose this mod and change settings. Changes apply when you resume. For manual installation, extract the game files beside JustCause2.exe, skipping the fomod folder. Settings are saved per profile.
 
-Requires Asset Composition 0.11.0 or later, Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
+Requires Just Cause 2 for Steam, Win32 executable 1.0.0.2, and a Win32 ASI loader that calls `InitializeASI`.
 
 1. Exit Just Cause 2.
 2. Install the ZIP in Vortex or extract the game files beside `JustCause2.exe`. For manual installation, skip the `fomod` folder.
@@ -10,13 +10,13 @@ Requires Asset Composition 0.11.0 or later, Just Cause 2 for Steam, Win32 execut
 
 Change the options in the in-game Mods menu or edit an existing legacy `JC2GrappleAimAssist.ini`. Changes apply when you resume from the pause menu. `GeneralMargin` and `FlickMargin` accept `Half`, `Normal` and `Double`. `FlickMargin=Off` keeps the general margin through quick turns. Set `Geometry`, `Objects` or `Vehicles` to `0` to use stock aim for that category.
 
-Set `RangeMultiplier` from `1` to `10` (default `1.5`). Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use Independent Tether 2.0.20 or later for longer flights if installed.
+Set `RangeMultiplier` from `1` to `10` (default `1.5`). Click on Miss is enabled by default. Set `ClickOnMiss=0` to fire into empty space. The click uses effects from JC2's sound banks. Use [Independent Tether](https://github.com/Neonalig/JC2-Independent-Tether) for longer flights if installed.
 
 Enable **Diagnostic Logging** in the Mods menu or set `Logging=1` to create `GrappleAimAssist.log` beside the game. Logging defaults to off.
 
 ## Black Market Test
 
-In Asset Composition, choose Keep Multiple under Crash Dumps. Load a save and call the Black Market. Leave without placing an order. Open and close the PDA, grapple once, wait two seconds after release and call the Black Market again. Repeat after placing an order. Check that aim assist resumes after each menu. Check the preview log for JC2's grapple availability, restoration of stock grapple instructions and rearming. Test cancelling the beacon, returning from the shop and firing while falling. If JC2 closes, save both logs and the latest dumps before restarting.
+In Asset Composition, choose Keep Multiple under Crash Dumps. Load a save and call the Black Market. Leave without placing an order. Open and close the PDA, grapple once, wait two seconds after release and call the Black Market again. Repeat after placing an order. Check that aim assist resumes after each menu. Check the diagnostic log for JC2's grapple availability, restoration of stock grapple instructions and rearming. Test cancelling the beacon, returning from the shop and firing while falling. If JC2 closes, save both logs and the latest dumps before restarting.
 
 ## Gameplay Checks
 
@@ -44,8 +44,8 @@ Grapple a building with aim assist. Retain a red destructible, Alt-Tab, return a
 
 15. With logging on, close the parachute high above flat ground. Look straight down while the grapple icon is still empty and tap Grapple as you fall. Check the hook fires instead of a click and the log shows "Kept a stock grapple past the range". Repeat at a wall straight ahead and check the log line "Grapple hook hit ... from the stock aim point" or "missed the stock aim point" with its closest pass.
 16. If a grapple fired while falling does not attach, save `GrappleAimAssist.log` and `IndependentTether.log` straight away. The "First grapple" line now records Rico's velocity.
-17. With logging and Falling Control on, close the parachute high up and wait about one second until Rico tips into a skydive. Tap Grapple at a reachable surface just before and during the tip, then tap again. Save all JC2 logs if a shot does not fire. Check for "No wire observed before flight timeout ... Movement" and "Grapple press denied: the shot fired ... is still in flight".
-18. With Wingsuit, Parachute Improvements, Independent Tether and Panau Radio installed, check the log reaches "JC2 allowed grapple" after loading a save. A "did not join the player aim callback within 5 s" line means another mod hooked above the flight mods. Check aim assist still holds the icon.
+17. With logging and [Falling Control](https://github.com/Neonalig/JC2-Falling-Control) on, close the parachute high up and wait about one second until Rico tips into a skydive. Tap Grapple at a reachable surface just before and during the tip, then tap again. Save all JC2 logs if a shot does not fire. Check for "No wire observed before flight timeout ... Movement" and "Grapple press denied: the shot fired ... is still in flight".
+18. With [Wingsuit](https://github.com/Neonalig/JC2-Wingsuit), [Parachute Improvements](https://github.com/Neonalig/JC2-Parachute-Improvements), Independent Tether and [Panau Radio](https://github.com/Neonalig/JC2-Panau-Radio) installed, check the log reaches "JC2 allowed grapple" after loading a save. A "did not join the player aim callback within 5 s" line means another mod hooked above the flight mods. Check aim assist still holds the icon.
 19. With logging on, sweep the aim across a cliff or roof 115 to 125 m away at 1.5x range, standing and while running backwards. Check the icon drops just inside the range edge instead of holding a point the hook cannot reach, and the log shows "past the grapple range". Fire at the furthest held point and check the wire attaches.
 20. Grapple while swimming and during the tip into a skydive. If the hook does not fly, check you can grapple again within half a second and the log shows "Released a grapple shot with no hook in flight and no wire".
 21. At 1.5x range with logging on, tap Grapple at a surface 90 to 120 m away, standing and while running. Check Rico reels to it and the log shows "Grapple action finished. Hook range 120.0 m instead of the stock 80.0 m" followed by "First wire observed". Repeat at 1x and check the line reads 80.0 m for both.
